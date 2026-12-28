@@ -65,52 +65,57 @@ function M.label(bufnr)
   return ("%s@%d"):format(meta.profile or "?", bufnr)
 end
 
-local function running(bufnr)
-  local meta = bufnr and state.get(bufnr)
-  return meta ~= nil
-    and meta.status == "running"
-    and meta.job_id ~= nil
-    and vim.api.nvim_buf_is_valid(bufnr)
-end
+local running = state.is_running
 
 ---token -> 该 Agent 的 Buffer（已退出的不算）。
 ---@param token string|nil
 ---@return integer|nil
 function M.buffer_of_token(token)
-  if type(token) ~= "string" or token == "" then
-    return nil
-  end
-  for bufnr, meta in pairs(state.buffers) do
-    if meta.token == token and running(bufnr) then
-      return bufnr
-    end
-  end
-  return nil
+  return state.find_by_token(token, true)
 end
 
----target 解析：`bufnr:N` / `#N` 指 Buffer；`profile@N` 是消息前缀里的写法；
----其余按 profile 名，优先最近聚焦的、再取最近启动的。
+---Unified target resolver: `bufnr:N` / `#N`, `profile@N`, or `profile` name (last focused first, then latest).
+---When `allow_exited` is true, falls back to valid exited buffers still retained in Neovim (used by `read`).
 ---@param target string
+---@param allow_exited? boolean
 ---@return integer|nil
 ---@return string|nil err
-local function resolve(target)
+local function resolve(target, allow_exited)
   target = tostring(target or "")
+  local function matches(bufnr, expected_profile)
+    if type(bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(bufnr) then
+      return false
+    end
+    local meta = state.get(bufnr)
+    if not meta then
+      return false
+    end
+    if expected_profile and meta.profile ~= expected_profile then
+      return false
+    end
+    return allow_exited or running(bufnr)
+  end
+
+  local prefix = allow_exited and "no agent" or "no running agent"
+
   local n = target:match("^bufnr:(%d+)$") or target:match("^#(%d+)$")
   if n then
     local bufnr = tonumber(n)
-    if not running(bufnr) then
-      return nil, ("no running agent in buffer %s"):format(n)
+    if not matches(bufnr) then
+      return nil, ("%s in buffer %s"):format(prefix, n)
     end
     return bufnr
   end
+
   local name, at_n = target:match("^(.+)@(%d+)$")
   if name then
     local bufnr = tonumber(at_n)
-    if not running(bufnr) or state.get(bufnr).profile ~= name then
-      return nil, ("no running agent '%s'"):format(target)
+    if not matches(bufnr, name) then
+      return nil, ("%s '%s'"):format(prefix, target)
     end
     return bufnr
   end
+
   local focused = state.last_focused(target)
   if running(focused) then
     return focused
@@ -119,56 +124,21 @@ local function resolve(target)
   if bufnr then
     return bufnr
   end
-  return nil, ("no running agent '%s' (use 'list' to see targets)"):format(target)
-end
-
----read 用的目标解析：优先存活 Agent，找不到时接受仍保留在 Buffer 里的已退出 Agent。
----@param target string
----@return integer|nil
----@return string|nil err
-local function resolve_any(target)
-  local bufnr = resolve(target)
-  if bufnr then
-    return bufnr
-  end
-  target = tostring(target or "")
-  local n = target:match("^bufnr:(%d+)$") or target:match("^#(%d+)$")
-  if n then
-    local candidate = tonumber(n)
-    if candidate and state.get(candidate) and vim.api.nvim_buf_is_valid(candidate) then
-      return candidate
-    end
-    return nil, ("no agent in buffer %s"):format(n)
-  end
-  local name, at_n = target:match("^(.+)@(%d+)$")
-  if name then
-    local candidate = tonumber(at_n)
-    local meta = candidate and state.get(candidate)
-    if meta and meta.profile == name and vim.api.nvim_buf_is_valid(candidate) then
-      return candidate
-    end
-    return nil, ("no agent '%s'"):format(target)
-  end
-  local latest, latest_started = nil, -1
-  for candidate, meta in pairs(state.buffers) do
-    if meta.profile == target and vim.api.nvim_buf_is_valid(candidate) then
-      local started = meta.started_at or 0
-      if started >= latest_started then
-        latest, latest_started = candidate, started
-      end
+  if allow_exited then
+    local any_buf = state.find_latest_any(target)
+    if any_buf then
+      return any_buf
     end
   end
-  if latest then
-    return latest
-  end
-  return nil, ("no agent '%s' (use 'list' to see targets)"):format(target)
+  return nil, ("%s '%s' (use 'list' to see targets)"):format(prefix, target)
 end
 
 ---仍存活的 Agent 列表，供发送方挑选收件人。
 ---@return { name: string, profile: string, bufnr: integer, status: string, cwd: string? }[]
 function M.list()
   local out = {}
-  for bufnr, meta in pairs(state.buffers) do
+  for _, entry in ipairs(state.entries()) do
+    local bufnr, meta = entry.bufnr, entry.meta
     if running(bufnr) then
       out[#out + 1] = {
         name = M.label(bufnr),
@@ -199,8 +169,8 @@ function M.sanitize(text)
   end))
 end
 
----向另一个 Agent 投递一条消息：多行走 bracketed paste，默认末尾回车提交。
----目标正在弹窗时拒绝（和 herdr 一样，别把字打进一个不接受输入的界面），`force` 可覆盖。
+---Deliver a message to another Agent: multi-line uses bracketed paste, submits with Enter by default.
+---Refuses delivery while the target is showing a dialog or menu unless `force` is set.
 ---@param target string profile 名、"profile@N"、"bufnr:N" 或 "#N"
 ---@param text string
 ---@param opts? { from_token?: string, submit?: boolean, force?: boolean }
@@ -251,11 +221,11 @@ end
 function M.broadcast(text, opts)
   opts = opts or {}
   local sender = M.buffer_of_token(opts.from_token)
-  -- 先快照目标：发送过程中目标可能退出，边遍历边改 state.buffers 会漏发或报错
+  -- 先快照目标：发送过程中目标可能退出，边遍历边改 state 会漏发或报错
   local targets = {}
-  for bufnr in pairs(state.buffers) do
-    if running(bufnr) and bufnr ~= sender then
-      targets[#targets + 1] = bufnr
+  for _, entry in ipairs(state.entries()) do
+    if running(entry.bufnr) and entry.bufnr ~= sender then
+      targets[#targets + 1] = entry.bufnr
     end
   end
   local results = {}
@@ -296,7 +266,7 @@ function M.handle(req)
       }),
     }
   elseif req.method == "read" then
-    local bufnr, err = resolve_any(req.target)
+    local bufnr, err = resolve(req.target, true)
     if not bufnr then
       return { ok = false, err = err }
     end
@@ -335,10 +305,8 @@ function M.handle(req)
     if bufnr then
       return { ok = true, me = M.label(bufnr) }
     end
-    for _, meta in pairs(state.buffers) do
-      if req.token ~= nil and meta.token == req.token then
-        return { ok = false, err = "this agent has exited" }
-      end
+    if state.find_by_token(req.token, false) then
+      return { ok = false, err = "this agent has exited" }
     end
     return { ok = false, err = "not inside an agent buffer" }
   end

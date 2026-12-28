@@ -46,7 +46,7 @@ local function argv()
   return out
 end
 
-local function call(req)
+local function open_rpc()
   local addr = vim.env.AGENT_BUFFER_ADDR
   if not addr or addr == "" then
     die("AGENT_BUFFER_ADDR is not set: run this inside an agent started by agent-buffer")
@@ -61,6 +61,10 @@ local function call(req)
   if chan == 0 then
     die("cannot connect to Neovim at " .. addr)
   end
+  return chan
+end
+
+local function call_on(chan, req)
   local ok, res = pcall(
     vim.fn.rpcrequest,
     chan,
@@ -68,10 +72,17 @@ local function call(req)
     "return require('agent-buffer.message').handle(...)",
     { req }
   )
-  vim.fn.chanclose(chan)
   if not ok then
+    pcall(vim.fn.chanclose, chan)
     die(tostring(res))
   end
+  return res
+end
+
+local function call(req)
+  local chan = open_rpc()
+  local res = call_on(chan, req)
+  pcall(vim.fn.chanclose, chan)
   return res
 end
 
@@ -251,37 +262,51 @@ elseif command == "wait" then
   local interval = 200
   local deadline = vim.uv.now() + timeout
   local last_text, last_change = nil, vim.uv.now()
+  local seen_running = false
+  local lines_opt = number_flag("--lines") or 60
+  local chan = open_rpc()
+  local function finish(code, msg)
+    pcall(vim.fn.chanclose, chan)
+    if code == 0 then
+      print(msg)
+      os.exit(0)
+    end
+    die(msg)
+  end
   while true do
-    local res = call({ method = "read", target = target, lines = number_flag("--lines") or 60 })
+    local res = call_on(chan, { method = "read", target = target, lines = lines_opt })
     if not res.ok then
-      die(res.err)
+      -- 若之前已观察到目标在运行，而现在 buffer 不见了（例如 close_on_exit 自动关闭），按已退出处理
+      if seen_running then
+        finish(0, "exited (buffer closed)")
+      end
+      finish(1, res.err)
+    end
+    if res.status == "running" then
+      seen_running = true
     end
     local text = res.text or ""
     -- 先看匹配：目标打印完标记就退出时，`--match` 仍应报 matched 而不是 exited
     if match and text:find(match, 1, true) then
-      print("matched")
-      os.exit(0)
+      finish(0, "matched")
     end
     if pattern and text:find(pattern) then
-      print("matched")
-      os.exit(0)
+      finish(0, "matched")
     end
     -- 目标先退出了：正常返回，让调用方读最后的输出，而不是报「找不到 Agent」
     if res.status and res.status ~= "running" then
-      print(("exited (code %s)"):format(tostring(res.exit_code)))
-      os.exit(0)
+      finish(0, ("exited (code %s)"):format(tostring(res.exit_code)))
     end
     if not match and not pattern then
       if text ~= last_text then
         last_text, last_change = text, vim.uv.now()
       elseif vim.uv.now() - last_change >= quiet_ms then
         -- 「安静」不是「完成」：Agent 思考超过 quiet_ms 时这里也会返回
-        print("quiet")
-        os.exit(0)
+        finish(0, "quiet")
       end
     end
     if vim.uv.now() >= deadline then
-      die(("timed out after %dms"):format(timeout))
+      finish(1, ("timed out after %dms"):format(timeout))
     end
     -- 轮询留在 CLI 里：Neovim 端不需要任何定时器
     vim.wait(interval, function()

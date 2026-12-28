@@ -3,48 +3,39 @@
 local M = {}
 
 local config = require("agent-buffer.config")
+local screen = require("agent-buffer.screen")
 local resolve_cmd = config.resolve_cmd
 
--- 可用的滚动字节序列（normal_scroll_send / normal_scroll_keys_send / profile.scroll_send）
-local SCROLL_KINDS = { "page", "arrow", "sgr", "x10", "opencode_line" }
+local SCROLL_KINDS = config.SCROLL_KINDS
+local PROFILE_FIELDS = config.PROFILE_FIELDS
 
--- profile 支持的字段。拼错的键会静默失效，所以这里显式列出来比对。
-local PROFILE_FIELDS = {
-  cmd = true,
-  cwd = true,
-  env = true,
-  clear_env = true,
-  input_marker = true,
-  dialog_hint = true,
-  dialog_pattern = true,
-  ready_pattern = true,
-  scroll_send = true,
-}
+local function is_valid_scroll_send(v)
+  if vim.tbl_contains(SCROLL_KINDS, v) then
+    return true
+  end
+  return type(v) == "table" and type(v.up) == "string" and v.up ~= "" and type(v.down) == "string" and v.down ~= ""
+end
 
----字符串或非空字符串数组
+---非空字符串或非空字符串数组
 ---@param v any
 ---@return boolean
 local function is_string_or_list(v)
   if type(v) == "string" then
-    return true
+    return v ~= ""
   end
   if type(v) ~= "table" or #v == 0 then
     return false
   end
   for _, item in ipairs(v) do
-    if type(item) ~= "string" then
+    if type(item) ~= "string" or item == "" then
       return false
     end
   end
   return true
 end
 
----合法的 Lua pattern（字符串）
----@param v any
----@return boolean
-local function is_pattern(v)
-  return type(v) == "string" and pcall(string.find, "", v) ~= false
-end
+---合法的非空 Lua pattern（与 screen / input 共用单一事实源）
+local is_pattern = screen.is_valid_pattern
 
 function M.check()
   local health = vim.health
@@ -156,13 +147,24 @@ function M.check()
         end
       end
     end
-    if p.scroll_send ~= nil and not vim.tbl_contains(SCROLL_KINDS, p.scroll_send) then
+    if p.scroll_send ~= nil and not is_valid_scroll_send(p.scroll_send) then
       health.warn(
-        ("[%s] invalid scroll_send = %s: use page / arrow / sgr / x10 / opencode_line"):format(
+        ("[%s] invalid scroll_send = %s: use page / arrow / sgr / x10 / opencode_line or { up = ..., down = ... }"):format(
           name,
           tostring(p.scroll_send)
         )
       )
+    end
+    if p.config_files ~= nil then
+      if type(p.config_files) ~= "table" then
+        health.warn(("[%s] invalid config_files: expected a list of { path = ..., label?, scope? }"):format(name))
+      else
+        for idx, cf in ipairs(p.config_files) do
+          if type(cf) ~= "table" or type(cf.path) ~= "string" or cf.path == "" then
+            health.warn(("[%s] invalid config_files[%d]: expected table with non-empty string 'path'"):format(name, idx))
+          end
+        end
+      end
     end
     -- 未知字段：拼错（如 dialog_patter）不会报错，只会安静地不生效
     for key in pairs(p) do
@@ -221,16 +223,16 @@ function M.check()
   end
 
   local send = opts.normal_scroll_send
-  if not vim.tbl_contains(SCROLL_KINDS, send) then
+  if not is_valid_scroll_send(send) then
     health.warn(
-      ("invalid normal_scroll_send = %s: use page / arrow / sgr / x10 / opencode_line"):format(tostring(send))
+      ("invalid normal_scroll_send = %s: use page / arrow / sgr / x10 / opencode_line or { up = ..., down = ... }"):format(tostring(send))
     )
   end
 
   local keys_send = opts.normal_scroll_keys_send
-  if keys_send ~= "auto" and not vim.tbl_contains(SCROLL_KINDS, keys_send) then
+  if keys_send ~= "auto" and not is_valid_scroll_send(keys_send) then
     health.warn(
-      ("invalid normal_scroll_keys_send = %s: use auto / page / arrow / sgr / x10 / opencode_line"):format(
+      ("invalid normal_scroll_keys_send = %s: use auto / page / arrow / sgr / x10 / opencode_line or { up = ..., down = ... }"):format(
         tostring(keys_send)
       )
     )

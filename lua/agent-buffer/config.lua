@@ -1,32 +1,56 @@
 local M = {}
 
+-- 滚动转发支持的命名字节序列（config / input / health 共用单一事实源）
+M.SCROLL_KINDS = { "page", "arrow", "sgr", "x10", "opencode_line" }
+
+-- 单个 profile 支持的字段 schema（拼错的键会静默失效，由 health 消费此表校验）
+M.PROFILE_FIELDS = {
+  cmd = true,
+  cwd = true,
+  env = true,
+  clear_env = true,
+  input_marker = true,
+  dialog_hint = true,
+  dialog_pattern = true,
+  ready_pattern = true,
+  scroll_send = true,
+  config_files = true,
+}
+
 -- 内置常用 Agent profile，开箱即用（用户可覆盖/追加，见 setup 的合并逻辑）。
 -- cmd 只放裸命令，不带会话恢复 flag——默认开新会话更安全；想恢复的用户自己加
 -- （如 pi/claude/opencode 加 -c，codex 用 resume --last，copilot 用 --continue，见 README）。
--- Windows：npm CLI 的 sh 包装脚本不能直接 jobstart（E903），用 .cmd 变体；
---         macOS/Linux 用原命令名。
+-- Windows 下统一由 resolve_cmd 自动匹配 .exe / .cmd / .bat，同时兼容原生二进制与 npm CLI 包装，
+-- 避免硬编码 .cmd 导致原生 .exe 安装不可识别。
 local function builtin_profiles()
-  local is_win = vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1
-  local function exe(name)
-    return is_win and (name .. ".cmd") or name
-  end
   return {
-    -- pi：多数弹窗底部有 "escape/ctrl+c to cancel"；/resume 没有，靠上下空行夹着的 "> 搜索" 行识别。
-    pi       = {
-      cmd = { exe("pi") },
+    -- pi: most dialogs show "escape/ctrl+c to cancel"; /resume uses a "> search" row surrounded by blank lines.
+    pi = {
+      cmd = { "pi" },
       dialog_hint = "escape/ctrl+c to cancel",
       dialog_pattern = "\n[ \t]*\n>[^\n]*\n[ \t]*\n",
     },
-    claude   = { cmd = { exe("claude") }, dialog_hint = { "Esc to close", "Esc to clear" } },
-    -- OpenCode 默认的单行滚动键（Ctrl+Alt+Y / Ctrl+Alt+E）：j/k 到 buffer 边界后用它们
-    -- 滚 Agent 自己的历史。用 profile 字段声明，不要在代码里按 profile 名硬编码。
-    opencode = { cmd = { exe("opencode") }, input_marker = "┃", scroll_send = "opencode_line" },
-    codex    = { cmd = { exe("codex") }, dialog_hint = { "esc clear search/close", "esc back" } },
-    copilot  = { cmd = { exe("copilot") }, input_marker = "┃" },
-    -- Antigravity CLI（agy 是独立二进制，Windows 上也是 agy.exe，由 resolve_cmd 自动补 .exe）。
-    -- 弹窗底栏分两套：组件自拼的 "Keyboard: ... esc Clear Search/Exit"（esc 与动作词分开渲染）
-    -- 以及带提示的 "esc to cancel" / "esc dismiss" 等。
-    agy      = {
+    claude = {
+      cmd = { "claude" },
+      dialog_hint = { "Esc to close", "Esc to clear" },
+    },
+    -- OpenCode single-line scroll keys (Ctrl+Alt+Y / Ctrl+Alt+E), expressed as data-driven sequences.
+    opencode = {
+      cmd = { "opencode" },
+      input_marker = "┃",
+      scroll_send = { up = "\27\25", down = "\27\5" },
+    },
+    codex = {
+      cmd = { "codex" },
+      dialog_hint = { "esc clear search/close", "esc back" },
+    },
+    copilot = {
+      cmd = { "copilot" },
+      input_marker = "┃",
+    },
+    -- Antigravity CLI (agy): dialog footers either render "Keyboard: ... esc Clear Search/Exit"
+    -- or explicit "esc to cancel" / "esc dismiss" hints.
+    agy = {
       cmd = { "agy" },
       dialog_hint = {
         "keyboard:",
@@ -59,10 +83,9 @@ M.defaults = {
   default_profile = nil,
   -- 创建/打开 Agent Buffer 时是否自动进入 Terminal Mode
   auto_insert = false,
-  -- 在 Agent Buffer 上把 <Esc> 映射为退出 Terminal Mode（<C-\><C-n>）。
-  -- 仅 buffer-local（只作用 Agent Buffer，不影响其他终端），herdr 风格一键切回 Normal。
-  -- 代价：映射后 Agent 收不到裸 <Esc>（chat 类 Agent 输入框很少需要；确需时可临时
-  -- :setlocal nowrap... 或关闭本项）。设 false 恢复原生行为（靠 <C-\><C-n> 手动退出）。
+  -- Map <Esc> in Terminal Mode to leave to Normal Mode (<C-\><C-n>), buffer-local to Agent buffers.
+  -- When the profile declares dialog hints/patterns/markers, <Esc> closes active dialogs first.
+  -- Set false to keep native terminal <Esc> behavior (exit via <C-\><C-n>).
   map_esc = true,
   -- Agent 正常退出（exit_code == 0，如 pi 的 /q）时自动关闭其 Buffer 与窗口。
   -- true / "success" = 只在正常退出时关；"always" = 任何退出（崩溃、Ctrl-C）都关；false = 从不。
@@ -83,8 +106,8 @@ M.defaults = {
   -- 设 false 可关闭（恢复 j/k 原生移动光标）。
   normal_scroll_keys = true,
   -- j/k 到达 buffer 边界后的滚动输入；auto = 用 profile.scroll_send（没声明则沿用
-  -- normal_scroll_send）。例如内置 opencode 声明了 scroll_send = "opencode_line"。
-  -- 也可显式设为 "page"、"arrow"、"sgr"、"x10" 或 "opencode_line"。
+  -- normal_scroll_send）。内置 opencode 声明了数据驱动表 { up = "\27\25", down = "\27\5" }。
+  -- 也可显式设为 "page"、"arrow"、"sgr"、"x10"、"opencode_line" 或 { up = ..., down = ... }。
   normal_scroll_keys_send = "auto",
   -- 转发给 Agent 的「滚动」用哪种字节序列。opencode/pi 实测对鼠标序列（sgr/x10）都无反应，
   -- 故提供键盘滚动键作为备选（很多 TUI 的历史滚动也响应这些键）：
@@ -108,57 +131,163 @@ local function is_absolute(path)
   return path:match("^/") ~= nil or path:match("^%a:[/\\]") ~= nil or path:match("^\\\\") ~= nil
 end
 
----在 PATH 上找命令；Windows 下补 .cmd / .bat / .exe（npm CLI 的 sh 包装不能直接 jobstart）。
----绝对路径也能处理（executable() 直接判断文件本身）。
----带路径分隔符的相对路径是按 `jobstart` 的 cwd（= profile.cwd）解析的，不是 Neovim 的
----cwd，所以传了 cwd 时也要按它再试一次，否则会误判「不可运行」。
+local function is_vscode_copilot_shim(cmd_low, resolved)
+  return cmd_low:match("^copilot") ~= nil
+    and resolved:gsub("\\", "/"):lower():find("copilot%-shim/", 1, false) ~= nil
+end
+
+local cached_path_env = nil
+local cached_path_index = nil
+
+local function build_path_index(is_win)
+  local env_path = vim.env.PATH or ""
+  if cached_path_index and cached_path_env == env_path then
+    return cached_path_index
+  end
+  cached_path_env = env_path
+  cached_path_index = {}
+
+  local uv = vim.uv or vim.loop
+  if not uv then
+    return cached_path_index
+  end
+  local sep = is_win and ";" or ":"
+  for dir in env_path:gmatch("[^" .. sep .. "]+") do
+    local clean = dir:gsub('^"(.*)"$', "%1")
+    if clean ~= "" then
+      local handle = uv.fs_scandir(clean)
+      if handle then
+        while true do
+          local name, typ = uv.fs_scandir_next(handle)
+          if not name then
+            break
+          end
+          if typ == "file" or typ == "link" or typ == nil then
+            local full = (clean .. "/" .. name):gsub("\\", "/")
+            local key = is_win and name:lower() or name
+            if not cached_path_index[key] then
+              if is_win then
+                if not is_vscode_copilot_shim(key, full) then
+                  cached_path_index[key] = full
+                end
+              else
+                local st = uv.fs_stat(full)
+                if st and st.type == "file" and st.mode and bit.band(st.mode, 0x49) ~= 0 then
+                  cached_path_index[key] = full
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return cached_path_index
+end
+
+---Resolve an executable on PATH (cached per PATH value) or relative to `cwd` when `cmd` contains separators.
+---On Windows, prioritizes directly spawnable extensions (.exe/.cmd/.bat/.com) and skips extensionless
+---POSIX shims and VS Code's copilot-shim stub.
 ---@param cmd string
----@param cwd? string jobstart 用的工作目录（profile.cwd）
+---@param cwd? string jobstart working directory (profile.cwd)
 ---@return string|nil
 function M.resolve_cmd(cmd, cwd)
   if type(cmd) ~= "string" or cmd == "" then
     return nil
   end
-  local exts = { "" }
-  if vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1 then
-    exts = { "", ".cmd", ".bat", ".exe" }
-  end
-  -- 带分隔符的相对路径由 jobstart 按它的 cwd（profile.cwd / restart 的旧 cwd）解析，
-  -- 所以有 cwd 时只看 cwd 下的那个文件；退回到 Neovim 的 cwd 会解析到另一个同名程序。
-  local candidates = {}
-  if cwd and cwd ~= "" and cmd:find("[/\\]") and not is_absolute(cmd) then
-    candidates[1] = (cwd .. "/" .. cmd):gsub("\\", "/")
-  else
-    candidates[1] = cmd
-  end
-  for _, base in ipairs(candidates) do
+  local is_win = vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1
+  local win_exts = { ".exe", ".cmd", ".bat", ".com" }
+  local low = cmd:lower()
+  local has_win_ext = is_win
+    and (low:match("%.exe$") or low:match("%.cmd$") or low:match("%.bat$") or low:match("%.com$")) ~= nil
+  local exts = (is_win and not has_win_ext) and win_exts or { "" }
+
+  -- Paths with separators are resolved directly (honoring jobstart cwd for relative paths).
+  local has_sep = cmd:find("[/\\]") ~= nil
+  if has_sep then
+    local base = (cwd and cwd ~= "" and not is_absolute(cmd))
+        and ((cwd .. "/" .. cmd):gsub("\\", "/"))
+      or cmd
     for _, ext in ipairs(exts) do
       if vim.fn.executable(base .. ext) == 1 then
         return vim.fn.exepath(base .. ext)
       end
     end
+    return nil
   end
-  return nil
+
+  local idx = build_path_index(is_win)
+  local key = is_win and low or cmd
+  if is_win and not has_win_ext then
+    for _, ext in ipairs(win_exts) do
+      if idx[key .. ext] then
+        return idx[key .. ext]
+      end
+    end
+    return nil
+  end
+  return idx[key]
+end
+
+---Return sorted list of runnable profile names and the current default_profile.
+---@param profiles_map? table
+---@return string[], string|nil
+function M.runnable_profiles(profiles_map)
+  local runnable = {}
+  local map = profiles_map or (M.options and M.options.profiles)
+  local default_prof = M.options and M.options.default_profile or nil
+  if type(map) == "table" then
+    for name, prof in pairs(map) do
+      if type(prof) == "table" and type(prof.cmd) == "table" and type(prof.cmd[1]) == "string" then
+        if M.resolve_cmd(prof.cmd[1], prof.cwd) then
+          runnable[#runnable + 1] = name
+        end
+      end
+    end
+    table.sort(runnable)
+  end
+  return runnable, default_prof
 end
 
 function M.setup(opts)
   opts = opts or {}
-  -- 内置 profile 先铺底，用户 profiles 深度合并覆盖/追加（用户同名 profile 赢）
-  local profiles = vim.tbl_deep_extend("force", builtin_profiles(), opts.profiles or {})
+  -- 内置 profile 先铺底；用户 profiles 传 false 可禁用对应内置 profile，传表则深度合并覆盖/追加
+  local user_profiles = type(opts.profiles) == "table" and opts.profiles or {}
+  local profiles = builtin_profiles()
+  for name, override in pairs(user_profiles) do
+    if override == false then
+      profiles[name] = nil
+    elseif type(override) == "table" then
+      if type(profiles[name]) == "table" then
+        profiles[name] = vim.tbl_deep_extend("force", profiles[name], override)
+      else
+        profiles[name] = vim.deepcopy(override)
+      end
+    end
+  end
   -- 先用 defaults 合并非 profiles 字段，再把合并好的 profiles 塞进去
   M.options = vim.tbl_deep_extend("force", vim.deepcopy(M.defaults), opts)
   M.options.profiles = profiles
   M.setup_done = true
 
-  -- default_profile 解析：nil 或指向不存在的 profile 时自动回退（claude 优先，否则第一个）。
+  -- default_profile 解析：nil 或指向不存在的 profile 时优先选本机可运行的 profile
+  -- （claude 可运行优先，否则按字典序取首个可运行项；均不可运行时退回 claude 或首个已配置项）。
   local function resolve_default()
+    local runnable = M.runnable_profiles(profiles)
+    for _, name in ipairs(runnable) do
+      if name == "claude" then
+        return "claude"
+      end
+    end
+    if #runnable > 0 then
+      return runnable[1]
+    end
     if profiles.claude then
       return "claude"
     end
-    for name in pairs(profiles) do
-      return name  -- 兜底：取第一个 profile 名
-    end
-    return nil
+    local names = vim.tbl_keys(profiles)
+    table.sort(names)
+    return names[1]
   end
 
   local dp = M.options.default_profile

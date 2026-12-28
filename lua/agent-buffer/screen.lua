@@ -81,54 +81,123 @@ function M.matches(lines, patterns)
   return false
 end
 
----profile 里的判据可能是单个字符串、字符串表或写错的类型；统一成纯字符串表。
----写错的类型直接忽略：判据只在 <Esc> 和投递消息时调用，不该因此抛错。
+---Single source of truth for Lua pattern validation across input, screen, and health checks.
+---Rejects empty string `""` because `string.find(s, "")` always matches (would lock <Esc> in dialog mode).
+---@param pattern any
+---@return boolean
+function M.is_valid_pattern(pattern)
+  return type(pattern) == "string" and pattern ~= "" and pcall(string.find, "", pattern) ~= false
+end
+
+---Pure readiness check for `open_current_file` / `spawn` initial prompt delivery.
+---When `pattern` is set, waits specifically for `pattern` (never bypassed by unrelated output).
+---@param tail string
+---@param pattern? string
+---@return boolean
+function M.is_ready(tail, pattern)
+  if type(tail) ~= "string" then
+    return false
+  end
+  if type(pattern) == "string" and pattern ~= "" then
+    if not M.is_valid_pattern(pattern) then
+      return tail:find("%S") ~= nil
+    end
+    return tail:find(pattern) ~= nil
+  end
+  return tail:find("%S") ~= nil
+end
+
+---Normalize a profile criterion (single string or list) into a non-empty string list.
+---Shared by `input.lua` (which passes `on_invalid` to warn once) and `screen.in_dialog` (silent).
 ---@param v any
----@param validate? boolean 是否按 Lua pattern 校验（dialog_pattern 用）
----@return table|nil
-local function strings(v, validate)
+---@param on_invalid? fun(item: any)
+---@return string[]|nil
+function M.normalize_strings(v, on_invalid)
+  local list
   if type(v) == "string" then
-    v = { v }
-  elseif type(v) ~= "table" then
+    list = { v }
+  elseif type(v) == "table" and #v > 0 then
+    list = v
+  else
     return nil
   end
   local out = {}
-  for _, item in ipairs(v) do
-    if type(item) == "string" and item ~= "" and (not validate or pcall(string.find, "", item)) then
+  for _, item in ipairs(list) do
+    if type(item) == "string" and item ~= "" then
       out[#out + 1] = item
+    elseif on_invalid then
+      on_invalid(item)
     end
   end
   return #out > 0 and out or nil
 end
 
----该 Buffer 是否显示着弹窗/菜单：按 profile 声明的三类判据判断。
+---Normalize a profile Lua pattern criterion (single pattern or list) into valid Lua patterns.
+---@param v any
+---@param on_invalid? fun(item: any)
+---@return string[]|nil
+function M.normalize_patterns(v, on_invalid)
+  local list
+  if type(v) == "string" then
+    list = { v }
+  elseif type(v) == "table" and #v > 0 then
+    list = v
+  else
+    return nil
+  end
+  local out = {}
+  for _, item in ipairs(list) do
+    if M.is_valid_pattern(item) then
+      out[#out + 1] = item
+    elseif on_invalid then
+      on_invalid(item)
+    end
+  end
+  return #out > 0 and out or nil
+end
+
+---该 Buffer 是否显示着弹窗/菜单：按 profile 声明的三类判据判断（<Esc> 与消息投递共用）。
 ---input_marker 依赖光标位置，只有 Terminal Mode 下才可信，其余情况跳过（宁可不拦，也不误拦）。
 ---@param bufnr integer
 ---@param profile table
+---@param opts? { win?: integer, lines?: string[], hints?: string[], patterns?: string[], markers?: string[], terminal_mode?: boolean }
 ---@return boolean
-function M.in_dialog(bufnr, profile)
+function M.in_dialog(bufnr, profile, opts)
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return false
   end
-  local lines = screen_lines(bufnr)
-  local hints = strings(profile.dialog_hint)
+  opts = opts or {}
+  profile = profile or {}
+  local lines = opts.lines or screen_lines(bufnr)
+  local hints = opts.hints
+  if hints == nil then
+    hints = M.normalize_strings(profile.dialog_hint)
+  end
   if hints and M.has_hint(lines, hints) then
     return true
   end
-  local patterns = strings(profile.dialog_pattern, true)
+  local patterns = opts.patterns
+  if patterns == nil then
+    patterns = M.normalize_patterns(profile.dialog_pattern)
+  end
   if patterns and M.matches(lines, patterns) then
     return true
   end
-  local markers = strings(profile.input_marker)
+  local markers = opts.markers
+  if markers == nil then
+    markers = M.normalize_strings(profile.input_marker)
+  end
   if not markers then
     return false
   end
   -- 只有 Terminal Mode 下光标才反映 Agent 的输入框位置。Buffer 不在当前窗口、或用户在
   -- Normal 模式里滚动过之后，光标是 Neovim 自己的，拿它判断只会误报成弹窗。
-  if bufnr ~= vim.api.nvim_get_current_buf() or vim.api.nvim_get_mode().mode ~= "t" then
+  local in_term = opts.terminal_mode
+    or (bufnr == vim.api.nvim_get_current_buf() and vim.api.nvim_get_mode().mode == "t")
+  if not in_term then
     return false
   end
-  return not M.cursor_in_input_box(vim.api.nvim_get_current_win(), markers)
+  return not M.cursor_in_input_box(opts.win or vim.api.nvim_get_current_win(), markers)
 end
 
 return M
