@@ -1,0 +1,104 @@
+*agent-buffer.txt*  *agent-buffer*  Any CLI Agent as a plain Neovim terminal buffer
+
+==============================================================================
+CONTENTS                                               *agent-buffer-contents*
+
+  1. Introduction ....................................... |agent-buffer-intro|
+  2. Commands ........................................ |agent-buffer-commands|
+  3. Mappings ........................................ |agent-buffer-mappings|
+  4. Lua API .............................................. |agent-buffer-api|
+  5. Inter-Agent CLI ...................................... |agent-buffer-cli|
+
+==============================================================================
+1. INTRODUCTION                                           *agent-buffer-intro*
+
+`agent-buffer.nvim` hosts any CLI coding Agent (`pi`, `claude`, `opencode`,
+`codex`, `copilot`, `agy`, or custom profiles) inside a standard Neovim 0.13+
+terminal buffer with zero external dependencies, smart `<Esc>`, Normal-mode
+scroll forwarding, and built-in Agent <-> Agent RPC messaging.
+
+Run `:checkhealth agent-buffer` to inspect Neovim version, `autoread`, profile
+executables, and live Agent buffers.
+
+==============================================================================
+2. COMMANDS                                            *agent-buffer-commands*
+
+  :AgentBuffer [profile]        Jump to the latest running buffer for
+                                [profile] or create one. Supports `:vertical`
+                                and `:tab` modifiers.
+  :AgentBufferNew [profile]     Always create a new Agent buffer.
+  :AgentBufferSend[!] [text]    Send [text] (or Visual range lines) to the
+                                target Agent; `!` also submits with Enter.
+  :AgentBufferTell[!] <target> <text>
+                                Send a prompt to another Agent (`claude`,
+                                `bufnr:3`, `claude@3`, `#3`); `!` bypasses
+                                the active-dialog guard.
+  :AgentBufferRestart           Validate profile executable, stop the current
+                                Agent process, and open a new buffer (keeping
+                                the old buffer intact).
+  :AgentBufferKill              Terminate the current Agent buffer's process.
+
+==============================================================================
+3. MAPPINGS                                            *agent-buffer-mappings*
+
+The plugin defines no global keymaps; bind these `<Plug>` targets as desired:
+
+  <Plug>(AgentBufferOpen)                  Open/jump to default Agent
+  <Plug>(AgentBufferSendLine)              Send current line to target Agent
+  <Plug>(AgentBufferSendLineAndSubmit)     Send current line & press Enter
+  <Plug>(AgentBufferSendVisual)            Send Visual selection to Agent
+  <Plug>(AgentBufferSendVisualAndSubmit)   Send Visual selection & press Enter
+  <Plug>(AgentBufferTermNormal)            Leave Terminal Mode (`<C-\><C-n>`)
+  <Plug>(AgentBufferSendEsc)               Send literal `<Esc>` to Agent
+
+Inside Agent buffers, buffer-local `<Esc>` (controlled by `map_esc`) and
+Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
+`normal_scroll_keys`) are wired automatically.
+
+==============================================================================
+4. LUA API                                                  *agent-buffer-api*
+
+  local ab = require("agent-buffer")
+
+  ab.setup(opts)                     Configure defaults and merge profiles
+  ab.open(profile, opts)             Reuse latest live buffer or create new
+  ab.new(profile, opts)              Always spawn a new Agent buffer
+  ab.spawn(profile, opts)            Spawn hidden or visible helper Agent
+  ab.restart(opts)                   Restart current Agent profile
+  ab.kill()                          Stop current Agent process
+  ab.send(text, opts)                Send text (bracketed paste) to Agent
+  ab.send_line(opts)                 Send current line to target Agent
+  ab.send_visual(opts)               Send Visual selection to target Agent
+  ab.send_command(args, cmd)         Backing handler for `:AgentBufferSend`
+  ab.tell(target, text, opts)        Send message to another Agent buffer
+  ab.read(bufnr, opts)               Read recent terminal output rows
+  ab.send_keys(bufnr, key)           Send one logical key (`esc`, `ctrl-c`, ...)
+  ab.send_esc(bufnr)                 Send literal `<Esc>` to Agent
+  ab.scroll(dir, opts)               Forward scroll sequence (`"up"`/`"down"`)
+  ab.wheel_sequence(dir, col, row, count, send)
+                                     Build terminal scroll escape sequence
+  ab.open_current_file(opts)         Open vertical Agent and send file path
+  ab.is_agent_buffer(bufnr)          Return true if buffer is an Agent buffer
+  ab.status(bufnr)                   Public runtime status snapshot or nil
+  ab.list()                          List all tracked Agent buffer snapshots
+  ab.profiles()                      Sorted list of configured profile names
+  ab.profile(name)                   Read-only copy of a profile descriptor
+  ab.runnable_profiles()             Sorted runnable profile names + default
+  ab.config_files(profile_name)      Declared custom profile `config_files`
+
+==============================================================================
+5. INTER-AGENT CLI                                          *agent-buffer-cli*
+
+Every spawned Agent receives `AGENT_BUFFER_CLI`, `AGENT_BUFFER_ADDR`, and
+`AGENT_BUFFER_TOKEN` in its environment:
+
+  "$AGENT_BUFFER_CLI" list
+  "$AGENT_BUFFER_CLI" whoami
+  "$AGENT_BUFFER_CLI" tell <target> [--stdin] [--force] [--no-submit] <msg>
+  "$AGENT_BUFFER_CLI" tell --all <msg>
+  "$AGENT_BUFFER_CLI" read <target> [--lines N]
+  "$AGENT_BUFFER_CLI" key <target> <key>
+  "$AGENT_BUFFER_CLI" wait <target> [--match S|--regex P|--quiet-ms N|--timeout MS]
+  "$AGENT_BUFFER_CLI" spawn <profile> [--visible] [--cwd DIR] [msg]
+
+vim:tw=78:ts=8:ft=help:norl:

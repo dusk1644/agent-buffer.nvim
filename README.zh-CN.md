@@ -96,7 +96,7 @@ Agent 之间还能通过 Neovim 互发消息、群发、读输出、发按键、
 
 ```lua
 {
-  "pyman666/agent-buffer.nvim", -- 或本地目录
+  "dusk1644/agent-buffer.nvim", -- 或本地目录
   config = function()
     require("agent-buffer").setup({
       default_profile = "claude", -- 可选；不填自动挑（claude 优先）
@@ -198,7 +198,10 @@ profiles = {
     input_marker = "┃",               -- 光标行、光标左侧没有它 => 弹窗
     dialog_hint = "esc to close",      -- 底部 5 行非空行出现 => 弹窗（不分大小写）
     dialog_pattern = "\n>[^\n]*\n",    -- 可见文本（行间 "\n" 连接）匹配该 Lua pattern => 弹窗
-    scroll_send = "arrow",            -- j/k 到 buffer 边界后转发什么（page/arrow/sgr/x10/opencode_line）
+    scroll_send = "arrow",            -- j/k 到 buffer 边界后转发什么（page/arrow/sgr/x10/opencode_line 或 { up = "...", down = "..." }）
+    config_files = {                  -- 可选：供 ab.config_files() 暴露的 CLI 配置文件元数据
+      { label = "MyAgent config", scope = "global", path = "~/.myagent/config.json" },
+    },
   },
 }
 ```
@@ -265,8 +268,7 @@ EOF
 消息 `[agent-buffer] helper codex@7 exited (code 0)`，这条消息代替退出通知。helper 的环境变量里有
 `AGENT_BUFFER_PARENT` 指向父 Agent，可以在退出前用 `tell` 回报结果。helper 的 Buffer 会留着（不进 `:ls`），
 方便事后 `read` 最后的输出（除非开了 `close_on_exit`，那样它会像普通 Agent 一样被删掉），用完 `:bdelete`
-删掉即可。运行中的 helper 仍然是普通 Agent，`:AgentBuffer
-<profile>` 可能跳到它；想要新开一个用 `:AgentBufferNew`。`wait` 的轮询在客户端进程里做，Neovim 端不为它起任何
+删掉即可。运行中的 helper 仍然是普通 Agent，`:AgentBuffer <profile>` 可能跳到它；想要新开一个用 `:AgentBufferNew`。`wait` 的轮询在客户端进程里做，Neovim 端不为它起任何
 定时器。
 
 客户端是 `$AGENT_BUFFER_CLI`（随插件分发：Windows 下是 `bin/agent-buffer.cmd`，cmd/PowerShell 里用
@@ -336,6 +338,11 @@ ab.open_current_file()             -- 垂直分屏打开 Agent，并把当前文
 ab.scroll("up", { silent })        -- 把滚轮事件转发给 Agent（滚动其自身历史）
 ab.send_esc()                      -- 把裸 Esc 发给 Agent（关闭其弹窗）
 ab.is_agent_buffer(bufnr)          -- 判断某 Buffer 是否为 Agent Buffer
+ab.status(bufnr)                   -- 公开运行态快照：{ bufnr, profile, status, running, exit_code, cwd, started_at }
+ab.profiles()                      -- 返回所有已配置 profile 名称的有序列表
+ab.profile(name)                   -- 返回指定 profile 的只读副本（含 cmd / cwd 等），不存在时返回 nil
+ab.runnable_profiles()             -- 返回当前 PATH 上可运行的 profile 名称列表
+ab.config_files(profile_name)      -- 返回 profile 声明的 CLI 配置文件元数据（不传则返回全部）
 ab.list()                          -- 快照：{ bufnr, profile, job_id, status, exit_code, cwd, started_at }[]
 ```
 
@@ -408,18 +415,22 @@ vim.keymap.set("x", "<leader>aa", "<Plug>(AgentBufferSendVisual)", { remap = tru
 
 ## Buffer 元数据与事件
 
-每个 Agent Buffer 暴露 `vim.b.agent_buffer`：
+推荐使用 `require("agent-buffer").status(bufnr)` 查询 Agent Buffer 的运行状态（非 Agent Buffer 返回 `nil`）：
 
 ```lua
-vim.b.agent_buffer = {
-  profile = "pi",
-  job_id = 3,
-  status = "running", -- "running" | "exited"
-  exit_code = nil,    -- 退出时设置
-  cwd = "/path/to/project",
-  started_at = 12948504, -- vim.uv.now() 毫秒整数，用于排序
-}
+local info = require("agent-buffer").status(bufnr)
+-- {
+--   bufnr = 5,
+--   profile = "pi",
+--   status = "running", -- "running" | "exited"
+--   running = true,
+--   exit_code = nil,    -- 退出时设置
+--   cwd = "/path/to/project",
+--   started_at = 12948504, -- vim.uv.now() 毫秒整数，用于排序
+-- }
 ```
+
+为兼容轻量状态栏插件，同时保留 `vim.b[bufnr].agent_buffer` 只读镜像。
 
 并触发 `User AgentBufferOpen` / `User AgentBufferExit` 自动命令事件（详情在 `event.data`）。
 statusline、bufferline 等插件可基于这些自行集成。
@@ -443,49 +454,15 @@ statusline、bufferline 等插件可基于这些自行集成。
 （`:bprevious`/`:bnext`）切 buffer——这会把 Agent 在当前窗口里**再显示一份**，而不是跳到它的 tab。
 tab 式布局请用 `gt`/`gT` 在 Agent 之间切换；`H`/`L` 适合所有东西都在同一个 tab 里的布局（`:vertical`/`:horizontal`）。
 
-**`gg` / `k` 可能翻不到 Agent 更早的输出**（滚轮默认已转发，见下）。
+**`gg` / `k` 可能翻不到 Agent 更早的输出**：使用备用屏幕（alt-screen）的全屏 TUI 通常由 Agent
+自己维护历史，不写入 Neovim 终端的 `scrollback`：
 
-这里有两件事，原因可能不同：
-
-- Normal 模式下的 `gg` / `k` 滚的是 Neovim 终端 buffer 及其自身 scrollback。使用备用屏幕（alt-screen）
-  的全屏 TUI 通常不会把更早的输出留在普通 scrollback 里，所以可能没有更旧的内容可翻。Agent 是否实现了
-  可滚动的内部历史，取决于具体 Agent。
-- 滚轮能否驱动 Agent，取决于当前终端模式及鼠标输入的处理方式。在外部终端里滚轮能带动 Agent，是因为
-  Agent 启用了鼠标跟踪（`?1000h`；`?1006h` 选择 SGR 鼠标*编码格式*，通常需与跟踪模式组合），或终端的
-  alternate-scroll 模式（`?1007h`）把滚轮转换成方向键。
-
-- 本插件的 Agent Buffer 打开时处于 **Terminal Mode**，此时鼠标事件可以交给 Agent。但 `map_esc = true`
-  （默认）把 `<Esc>` 映射为退出到 **Normal Mode**——Normal 模式下滚轮由 Neovim 处理，不再作为终端鼠标
-  输入交给 Agent。**已实测确认**：留在 Terminal Mode 用滚轮能翻到 Agent 更早的历史，所以「滚轮失效」
-  是退到 Normal 模式所致。
-- **修复——`normal_scroll = true`（默认）**：Normal 模式下插件把 `<ScrollWheelUp>` /
-  `<ScrollWheelDown>` 通过 `chansend` 转发给 Agent（默认发 PageUp/PageDown；Agent 需要别的就设
-  `normal_scroll_send` 为 `sgr`/`x10`/`arrow`/`opencode_line`），滚轮就能驱动 Agent 自己的历史，
-  无需切回 Terminal Mode。设为 `false` 可关闭。
-- **`normal_scroll_keys = true`（默认）**：`j` / `k` 在终端 buffer 内仍逐行移动；到 buffer 首尾后才转发
-  给 Agent。Agent 用 profile 里的 `scroll_send` 声明自己的滚动键（内置 `opencode` 就声明了）；
-  其余 Agent 使用 `normal_scroll_send`。可用 `normal_scroll_keys_send` 覆盖，或将
-  `normal_scroll_keys` 设为 `false` 恢复原生 `j` / `k`。
-- **也有效**：留在 Terminal Mode（别按 `<Esc>`，保持 `i`）用滚轮——那里 Neovim 原生就会把鼠标事件
-  透传给 Agent。
-- **codex 用户**：给 profile 加 `--no-alt-screen`（如 `{ "codex", "--no-alt-screen" }`），codex 会以
-  inline 模式运行并保留终端 scrollback，Normal 模式的 `gg`/`k` 也能翻到更早输出。
-
-这**不是插件的 bug**，`scrollback` 选项也管不到（它管的是终端 buffer 自己的 scrollback）。
-
-## 测试
-
-```sh
-nvim --headless -u NONE -l tests/smoke.lua         # 核心启动/退出/文件刷新
-nvim --headless -u NONE -l tests/lifecycle.lua     # 多实例/restart/kill/删除清理
-nvim --headless -u NONE -l tests/send.lua          # send API 契约
-nvim --headless -u NONE -l tests/ux.lua            # close_on_exit / open_current_file / 光标
-nvim --headless -u NONE -l tests/normal_scroll.lua # 滚轮与 j/k 转发
-nvim --headless -u NONE -l tests/features.lua      # send!submit / :AgentBufferSend / list() / health
-nvim --headless -u NONE -l tests/regressions.lua   # 弹窗 pattern 降级 / 发送目标 / chansend 失败
-nvim --headless -u NONE -l tests/tell.lua          # Agent 间通信 / RPC 入口 / 客户端脚本
-nvim --headless -u NONE -l tests/pi_smoke.lua      # 真实 pi 启动+输出
-```
+- **Normal Mode** 下默认开启 `normal_scroll = true`（滚轮）与 `normal_scroll_keys = true`（`j`/`k`
+  到首尾时），会自动把滚动转发给 Agent（可通过 `normal_scroll_send`、`normal_scroll_keys_send` 或
+  profile 的 `scroll_send` 调整）。
+- **Terminal Mode** 下 Neovim 原生将鼠标滚轮透传给 Agent。
+- **codex 用户**：在 profile 中加 `--no-alt-screen`（如 `{ "codex", "--no-alt-screen" }`）即可 inline
+  运行并保留终端 scrollback，支持 `gg` / `k` 翻看历史。
 
 ## 许可
 
