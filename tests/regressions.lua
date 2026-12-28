@@ -359,6 +359,73 @@ ok(
   "the unrunnable command is reported clearly"
 )
 
+-- 9) Consecutive send_when_ready calls on the same buffer queue in FIFO order instead of dropping earlier payloads
+ab.setup({
+  profiles = { qtest = { cmd = long_cmd } },
+  default_profile = "qtest",
+  auto_insert = false,
+  ready_delay_ms = 20,
+  ready_timeout_ms = 250,
+})
+local qbuf = ab.open("qtest")
+local io_mod = require("agent-buffer.io")
+local delivered = {}
+local orig_ab_send_q = ab.send
+ab.send = function(text, sopts)
+  if sopts and sopts.bufnr == qbuf then
+    delivered[#delivered + 1] = { text = text, submit = sopts.submit }
+    return true
+  end
+  return orig_ab_send_q(text, sopts)
+end
+io_mod.send_when_ready(ab, qbuf, "first payload", true)
+io_mod.send_when_ready(ab, qbuf, "second payload", false)
+vim.wait(1000, function() return #delivered >= 2 end, 20)
+ab.send = orig_ab_send_q
+ok(#delivered == 2, "send_when_ready delivers all queued payloads instead of dropping earlier ones")
+ok(
+  delivered[1] and delivered[1].text == "first payload" and delivered[1].submit == true
+    and delivered[2] and delivered[2].text == "second payload" and delivered[2].submit == false,
+  "send_when_ready preserves FIFO order and submit flags"
+)
+
+-- 10) spawn({ visible = true }) configures buffer options & isolates sidescrolloff cleanly
+vim.cmd("only")
+local src_buf = vim.api.nvim_create_buf(true, false)
+vim.api.nvim_set_current_buf(src_buf)
+local src_win = vim.api.nvim_get_current_win()
+vim.wo[src_win].sidescrolloff = 7
+local sp_buf, sp_err = ab.spawn("qtest", { visible = true })
+ok(sp_buf ~= nil and sp_err == nil, "spawn({ visible = true }) succeeds")
+local sp_win = vim.api.nvim_get_current_win()
+ok(vim.api.nvim_win_get_buf(sp_win) == sp_buf, "visible spawn displays the spawned buffer")
+ok(vim.wo[sp_win].sidescrolloff == 0, "visible spawn sets sidescrolloff=0 on the agent window")
+local ok_saved_s, saved_s = pcall(vim.api.nvim_win_get_var, sp_win, "agent_buffer_saved_sidescrolloff")
+ok(ok_saved_s and saved_s == 7, "visible spawn remembers original sidescrolloff for restore")
+
+-- 11) open() reuse path protects against buffer-switch failure (e.g. modified buffer with nohidden)
+--     and cleans up any placeholder split instead of throwing or leaking windows.
+vim.cmd("only")
+local mod_buf = vim.api.nvim_create_buf(true, false)
+vim.api.nvim_set_current_buf(mod_buf)
+vim.api.nvim_buf_set_lines(mod_buf, 0, -1, false, { "unsaved edit" })
+vim.bo[mod_buf].modified = true
+local orig_hidden = vim.o.hidden
+vim.o.hidden = false
+local wins_before = #vim.api.nvim_list_wins()
+notices = {}
+vim.notify = function(msg)
+  notices[#notices + 1] = tostring(msg)
+end
+local ok_reuse, reuse_res = pcall(ab.open, "qtest")
+vim.notify = orig_notify
+vim.o.hidden = orig_hidden
+ok(ok_reuse, "open() reuse with modified buffer and nohidden does not throw")
+ok(reuse_res == nil, "open() returns nil when switching away from modified buffer fails")
+ok(#vim.api.nvim_list_wins() == wins_before, "failed open() reuse does not leak extra windows")
+ok(table.concat(notices, "\n"):find("failed to switch to agent buffer", 1, true) ~= nil, "failed open() reuse reports error")
+pcall(vim.api.nvim_buf_delete, mod_buf, { force = true })
+
 if #failures == 0 then
   print(("regressions: ALL %d PASSED"):format(passed))
   vim.cmd("qa!")

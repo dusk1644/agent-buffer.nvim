@@ -153,8 +153,9 @@ if type(k_callback) == "function" and type(j_callback) == "function" then
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   feed("k")
   local edge_call = scroll_calls[1]
-  ok(#scroll_calls == 1 and edge_call.send == "opencode_line",
-    "OpenCode edge keys use its single-line scroll binding")
+  ok(#scroll_calls == 1 and ab.wheel_sequence("up", 1, 1, 1, edge_call.send) == "\27\25"
+      and ab.wheel_sequence("down", 1, 1, 1, edge_call.send) == "\27\5",
+    "OpenCode edge keys use its data-driven single-line scroll binding")
   agent_state.set(agent, { profile = original_profile })
 
   ab.scroll = original_scroll

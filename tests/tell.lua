@@ -503,6 +503,14 @@ ok(
   "cli spawn resolves a relative --cwd from the caller's cwd"
 )
 
+-- Wait for the short-lived envp helper to finish its exit report so it cannot race with the broadcast capture below
+if cwd_buf then
+  vim.wait(3000, function()
+    local m = state.get(cwd_buf)
+    return not m or m.status ~= "running"
+  end, 20)
+end
+
 sent = {}
 ab.send = function(text, opts)
   sent[#sent + 1] = { text = text, opts = opts }
@@ -510,14 +518,18 @@ ab.send = function(text, opts)
 end
 local cast_hold_out = run_cli({ "tell", "--all", "--no-submit", "hold" })
 ab.send = original_send
--- helper 可能还活着，收件人数量不固定；关键是每一份都透传了 submit = false
+-- helper 可能还活着，收件人数量不固定；关键是每一份广播都透传了 submit = false
+local hold_sent = 0
 local all_nosubmit = true
 for _, item in ipairs(sent) do
-  if item.opts.submit ~= false then
-    all_nosubmit = false
+  if item.text:find("hold", 1, true) then
+    hold_sent = hold_sent + 1
+    if item.opts.submit ~= false then
+      all_nosubmit = false
+    end
   end
 end
-ok(cast_hold_out.code == 0 and #sent >= 2 and all_nosubmit, "cli tell --all --no-submit is honored")
+ok(cast_hold_out.code == 0 and hold_sent >= 2 and all_nosubmit, "cli tell --all --no-submit is honored")
 
 local spawn_out = run_cli({ "spawn", "envp" })
 ok(spawn_out.code == 0 and spawn_out.output:find("spawned envp@"), "cli spawn starts a helper")

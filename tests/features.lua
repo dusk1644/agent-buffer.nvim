@@ -288,6 +288,27 @@ end
 vim.fn.delete(other_dir, "rf")
 vim.fn.delete(probe_dir, "rf")
 
+if is_win then
+  local shim_dir = vim.fn.tempname()
+  local vs_shim = shim_dir .. "/copilot-shim"
+  vim.fn.mkdir(vs_shim, "p")
+  vim.fn.writefile({ "#!/bin/sh" }, shim_dir .. "/only_posix_ab_shim")
+  vim.fn.writefile({ "@echo off" }, shim_dir .. "/fake_ab_cli.cmd")
+  vim.fn.writefile({ "#!/bin/sh" }, shim_dir .. "/fake_ab_cli")
+  vim.fn.writefile({ "MZ" }, vs_shim .. "/copilot.exe")
+  local orig_path_ab = vim.env.PATH
+  vim.env.PATH = shim_dir .. ";" .. vs_shim .. ";" .. (orig_path_ab or "")
+  local r_shim = config.resolve_cmd("only_posix_ab_shim")
+  local r_cmd = config.resolve_cmd("fake_ab_cli")
+  local r_cop = config.resolve_cmd("copilot")
+  vim.env.PATH = orig_path_ab
+  vim.fn.delete(shim_dir, "rf")
+  ok(r_shim == nil, "Windows resolve_cmd skips extensionless POSIX shims")
+  ok(r_cmd ~= nil and r_cmd:lower():match("%.cmd$") ~= nil, "Windows resolve_cmd prefers .cmd over extensionless shim")
+  ok(r_cop == nil or r_cop:gsub("\\", "/"):lower():find("copilot%-shim/", 1, false) == nil,
+    "Windows resolve_cmd skips VS Code copilot-shim/copilot.exe")
+end
+
 -- 14) restart 沿用创建 Buffer 时的 cwd，:cd 之后不换目录
 local cwd_a = vim.fn.tempname() .. "-A"
 local cwd_b = vim.fn.tempname() .. "-B"
@@ -366,6 +387,122 @@ vim.wait(3000, function()
 end, 50)
 ok(#notices == 2, "notify_on_exit='always' also notifies while the buffer is on screen")
 vim.notify = orig_notify3
+
+-- 15) 公开状态 API（ab.status）、自定义 profile 配置元数据 API（ab.config_files）以及默认 setup 下 health 零配置字段告警
+ab.setup({
+  profiles = {
+    claude = {
+      config_files = {
+        { label = "Claude settings", scope = "global", path = "~/.claude/settings.json" },
+        { label = "Project CLAUDE.md", scope = "project", path = "{root}/CLAUDE.md" },
+      },
+    },
+  },
+})
+local st_snap = ab.status(shown_buf2)
+ok(type(st_snap) == "table" and st_snap.profile == "fail" and st_snap.status == "exited" and st_snap.running == false and type(st_snap.focused_at) == "number",
+  "ab.status() returns public snapshot (including focused_at) for an agent buffer")
+ok(ab.status(vim.api.nvim_create_buf(false, true)) == nil,
+  "ab.status() returns nil for a non-agent buffer")
+local cfs = ab.config_files()
+ok(type(cfs) == "table" and #cfs == 2, "ab.config_files() exposes configured profile config descriptors")
+local claude_cfs = ab.config_files("claude")
+ok(type(claude_cfs) == "table" and #claude_cfs == 2, "ab.config_files('claude') filters by profile")
+ab.setup()
+local claude_prof = ab.profile("claude")
+ok(type(claude_prof) == "table" and claude_prof.name == "claude" and type(claude_prof.cmd) == "table" and claude_prof.cmd[1] == "claude",
+  "ab.profile('claude') returns public profile descriptor")
+claude_prof.cmd[1] = "mutated"
+ok(ab.profile("claude").cmd[1] == "claude", "ab.profile() returns an isolated copy (caller mutation cannot corrupt config)")
+ok(ab.profile("nonexistent_profile_xyz") == nil, "ab.profile() returns nil for unknown profile")
+ok(type(config.PROFILE_FIELDS) == "table" and config.PROFILE_FIELDS.cmd == true and type(config.SCROLL_KINDS) == "table",
+  "config exports PROFILE_FIELDS and SCROLL_KINDS as single schema source")
+
+local orig_health = vim.health
+local stock_warns = {}
+vim.health = {
+  start = function() end,
+  ok = function() end,
+  info = function() end,
+  error = function() end,
+  warn = function(msg)
+    stock_warns[#stock_warns + 1] = tostring(msg)
+  end,
+}
+require("agent-buffer.health").check()
+vim.health = orig_health
+local schema_warns = {}
+for _, w in ipairs(stock_warns) do
+  if w:find("unknown field", 1, true) or w:find("invalid scroll_send", 1, true) or w:find("invalid config_files", 1, true) then
+    schema_warns[#schema_warns + 1] = w
+  end
+end
+ok(#schema_warns == 0, "stock ab.setup() produces zero profile schema warnings in :checkhealth agent-buffer (got: " .. table.concat(schema_warns, "; ") .. ")")
+
+-- 16) 默认 profile 优先选本机可运行的 profile，不可运行报错时提示本机可用列表
+ab.setup({
+  profiles = {
+    claude = { cmd = { "nonexistent_claude_bin_xyz_999" } },
+    codex = { cmd = long_cmd },
+    agy = false,
+    copilot = false,
+    opencode = false,
+    pi = false,
+  },
+})
+ok(config.options.default_profile == "codex",
+  "default_profile selects runnable profile ('codex') when claude is not runnable (got: " .. tostring(config.options.default_profile) .. ")")
+local unrunnable_notes = {}
+local orig_notify_feat = vim.notify
+vim.notify = function(msg)
+  unrunnable_notes[#unrunnable_notes + 1] = tostring(msg)
+end
+local bad_open = ab.open("claude")
+vim.notify = orig_notify_feat
+ok(bad_open == nil, "opening unrunnable profile returns nil")
+local bad_msg = table.concat(unrunnable_notes, "\n")
+ok(bad_msg:find("available: codex", 1, true) ~= nil,
+  "unrunnable profile error suggests available runnable profiles (got: " .. bad_msg .. ")")
+
+-- 17) 纯函数 is_ready 与统一 pattern 校验（拒绝空串 "" 防止 <Esc> 锁死），以及 :AgentBufferSend! 空文本按 Enter
+local screen = require("agent-buffer.screen")
+ok(screen.is_valid_pattern("") == false, "screen.is_valid_pattern rejects empty string ''")
+ok(screen.is_valid_pattern("[oops") == false, "screen.is_valid_pattern rejects malformed Lua pattern")
+ok(screen.is_valid_pattern("ready>") == true, "screen.is_valid_pattern accepts valid pattern")
+ok(screen.is_ready("booting logs...\nstill loading", "ready>") == false,
+  "is_ready returns false when ready_pattern is set and unrelated output appears (no Lua and/or bypass)")
+ok(screen.is_ready("booting...\nready> ", "ready>") == true,
+  "is_ready returns true once ready_pattern matches tail")
+ok(screen.is_ready("   \n\t ", nil) == false, "is_ready without pattern waits for non-whitespace")
+ok(screen.is_ready("any output", nil) == true, "is_ready without pattern accepts non-whitespace")
+
+-- :AgentBufferSend! 空文本与 send_command(text, { submit = true }) 均按 Enter 提交
+ab.setup({
+  profiles = { long = { cmd = long_cmd } },
+  default_profile = "long",
+  close_on_exit = false,
+  auto_insert = false,
+})
+local sc_buf = ab.open("long")
+local sc_sent = {}
+local orig_chansend_f = vim.fn.chansend
+vim.fn.chansend = function(job, data)
+  sc_sent[#sc_sent + 1] = data
+  return #data
+end
+local ok_empty_bang = ab.send_command("", { bang = true })
+local ok_opts_submit = ab.send_command("ping", { submit = true })
+vim.fn.chansend = orig_chansend_f
+ok(ok_empty_bang == true and sc_sent[1] == "\r", ":AgentBufferSend! with empty text submits Enter")
+ok(ok_opts_submit == true and sc_sent[2] == "ping\r", "send_command honors { submit = true } Lua option")
+if sc_buf and vim.api.nvim_buf_is_valid(sc_buf) then
+  vim.api.nvim_set_current_buf(sc_buf)
+  ab.kill()
+  vim.wait(2000, function()
+    local meta = vim.b[sc_buf] and vim.b[sc_buf].agent_buffer
+    return meta and meta.status == "exited"
+  end, 50)
+end
 
 if #failures == 0 then
   print(("features: ALL %d PASSED"):format(passed))

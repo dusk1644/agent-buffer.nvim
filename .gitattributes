@@ -1,0 +1,3 @@
+# Preserve executable POSIX shell launcher with LF and Windows batch wrapper with CRLF
+bin/agent-buffer text eol=lf
+bin/agent-buffer.cmd text eol=crlf

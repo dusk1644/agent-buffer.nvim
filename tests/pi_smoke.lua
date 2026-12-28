@@ -39,10 +39,8 @@ while vim.uv.now() < deadline do
   if #joined > 20 then
     break
   end
-  -- 若 job 已退出，也停
+  -- 若 job 已退出，也停（jobwait 返回 -1 表示仍在运行）
   if vim.fn.jobwait({ meta.job_id }, 0)[1] ~= -1 then
-    -- still running
-  else
     break
   end
 end
