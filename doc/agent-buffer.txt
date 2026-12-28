@@ -8,6 +8,7 @@ CONTENTS                                               *agent-buffer-contents*
   3. Mappings ........................................ |agent-buffer-mappings|
   4. Lua API .............................................. |agent-buffer-api|
   5. Inter-Agent CLI ...................................... |agent-buffer-cli|
+  6. Profiles & Options ............................... |agent-buffer-options|
 
 ==============================================================================
 1. INTRODUCTION                                           *agent-buffer-intro*
@@ -100,5 +101,35 @@ Every spawned Agent receives `AGENT_BUFFER_CLI`, `AGENT_BUFFER_ADDR`, and
   "$AGENT_BUFFER_CLI" key <target> <key>
   "$AGENT_BUFFER_CLI" wait <target> [--match S|--regex P|--quiet-ms N|--timeout MS]
   "$AGENT_BUFFER_CLI" spawn <profile> [--visible] [--cwd DIR] [msg]
+
+==============================================================================
+6. PROFILES & OPTIONS                                 *agent-buffer-options*
+
+Built-in profiles: `pi`, `claude`, `opencode`, `codex`, `copilot`, `agy`.
+Pass `profiles = { <name> = { ... } }` to `setup()` to override or add entries
+(pass `false` to disable a built-in profile).
+
+Profile fields:
+  `cmd`             Required executable + args list (OS suffix auto-resolved)
+  `cwd`             Optional working directory for `jobstart`
+  `env`/`clear_env` Optional environment table / clear inherited env
+  `input_marker`    Cursor-left input border string(s) for dialog detection
+  `dialog_hint`     Bottom-5-lines substring(s) for dialog detection
+  `dialog_pattern`  Visible-screen Lua pattern(s) for dialog detection
+  `ready_pattern`   Lua pattern for `open_current_file` / `spawn` readiness
+  `scroll_send`     `"page"`/`"arrow"`/`"sgr"`/`"x10"`/`"opencode_line"` or
+                    `{ up = "...", down = "..." }`
+  `config_files`    Optional CLI config descriptors for `ab.config_files()`
+
+Key global `setup()` options:
+  `default_profile`          Auto-picked runnable profile (`claude` first)
+  `auto_insert`              Enter Terminal Mode on open (default `false`)
+  `map_esc`                  Buffer-local smart `<Esc>` (default `true`)
+  `close_on_exit`            `false` / `true` / `"success"` / `"always"`
+  `notify_on_exit`           `"hidden"` (default) / `"always"` / `false`
+  `normal_scroll`            Forward mouse wheel in Normal Mode (`true`)
+  `normal_scroll_keys`       Forward boundary `j`/`k` in Normal Mode (`true`)
+  `ready_delay_ms`/`ready_timeout_ms`
+                             First-screen wait bounds (`150` / `4000`)
 
 vim:tw=78:ts=8:ft=help:norl:

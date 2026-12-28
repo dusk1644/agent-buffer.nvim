@@ -179,7 +179,10 @@ Agent 就是普通 Terminal Buffer：`<C-\><C-n>` 返回 Normal，`:hide`/`:spli
 只影响 Agent Buffer。之后可用 `<C-w>h/j/k/l` 或 `<C-w>w` 切换窗口；回到 Agent 窗口按 `i`/`a` 重新进入输入框。
 
 **智能 `<Esc>`**：Agent 里的弹窗/菜单（会话选择、设置、模型选择等）也靠 `<Esc>` 关闭。弹窗打开时 Agent 本来
-就不能输入，所以内置 profile 识别到弹窗时把 `<Esc>` 发给 Agent，否则照常回 Normal：
+就不能输入，所以内置 profile 识别到弹窗时把 `<Esc>` 发给 Agent，否则照常回 Normal。
+
+<details>
+<summary>内置 profile 弹窗识别规则与自定义字段（完整列表见 <code>:help agent-buffer-options</code>）</summary>
 
 | Profile | 如何识别弹窗 |
 |---|---|
@@ -206,11 +209,13 @@ profiles = {
 }
 ```
 
+</details>
+
 Lua pattern 在打开 Buffer 时就校验：写错的 `dialog_pattern` / `ready_pattern` 会被丢弃并提示，
 而不是每按一次 `<Esc>` 都报错；`:checkhealth agent-buffer` 会把它们列出来（包括拼错的 profile
 字段名——那些本来只会安静失效）。
 
-没识别出弹窗时，可把 `<Plug>(AgentBufferSendEsc)`（Terminal Mode）绑到某个键，手动发 `<Esc>`。
+没识别出弹窗时（例如 CLI 升级改了界面），可在 `profiles` 中覆盖弹窗判据或把 `<Plug>(AgentBufferSendEsc)`（Terminal Mode）绑到某个键手动发 `<Esc>`。
 设 `map_esc = false` 恢复原生行为（用 `<C-\><C-n>` 或 `<Plug>(AgentBufferTermNormal)` 退出）。
 
 ## 命令
@@ -368,7 +373,8 @@ vim.keymap.set("t", "<Esc><Esc>", "<Plug>(AgentBufferTermNormal)", { remap = tru
 vim.keymap.set("t", "<C-]>", "<Plug>(AgentBufferSendEsc)", { remap = true })        -- 可选：把 Esc 发给 Agent
 ```
 
-### 多 Agent 绑定示例
+<details>
+<summary>多 Agent 绑定示例（<code>&lt;leader&gt;a</code> + 动作 + agent 三键方案）</summary>
 
 内置了多个 Agent profile 时，用「动作 + agent」的两级键位最省心：`<leader>a` + 动作 + agent。
 动作 `v`/`s`/`t`/`f` = 垂直分屏 / 水平分屏 / 新 tab / 带当前文件；agent `p`/`c`/`o`/`x`/`g`/`a` = pi / claude / opencode / codex / copilot / agy。
@@ -412,6 +418,8 @@ end
 -- 发送类用 <Plug>（agent 无关，发给当前/最近聚焦的运行中 Agent）
 vim.keymap.set("x", "<leader>aa", "<Plug>(AgentBufferSendVisual)", { remap = true })
 ```
+
+</details>
 
 ## Buffer 元数据与事件
 

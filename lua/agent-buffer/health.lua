@@ -101,8 +101,12 @@ function M.check()
   if #names == 0 then
     health.warn("no profiles configured")
   end
+  local dialog_heuristic_count = 0
   for _, name in ipairs(names) do
     local p = opts.profiles[name] or {}
+    if p.dialog_hint ~= nil or p.dialog_pattern ~= nil or p.input_marker ~= nil then
+      dialog_heuristic_count = dialog_heuristic_count + 1
+    end
     if type(p.cmd) ~= "table" or #p.cmd == 0 or type(p.cmd[1]) ~= "string" then
       health.error(("[%s] invalid cmd: expected a non-empty list of strings, e.g. { \"claude\" }"):format(name))
     else
@@ -172,6 +176,14 @@ function M.check()
         health.warn(("[%s] unknown field '%s': typo? (it has no effect)"):format(name, tostring(key)))
       end
     end
+  end
+
+  if dialog_heuristic_count > 0 then
+    health.info(
+      "Dialog detection uses profile UI heuristics (dialog_hint/dialog_pattern/input_marker): "
+        .. "if a CLI upgrade changes its TUI and <Esc> stops closing dialogs, override those fields "
+        .. "in setup({ profiles = ... }) or map <Plug>(AgentBufferSendEsc)"
+    )
   end
 
   local dp = opts.default_profile

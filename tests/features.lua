@@ -420,10 +420,13 @@ ok(type(config.PROFILE_FIELDS) == "table" and config.PROFILE_FIELDS.cmd == true 
 
 local orig_health = vim.health
 local stock_warns = {}
+local stock_infos = {}
 vim.health = {
   start = function() end,
   ok = function() end,
-  info = function() end,
+  info = function(msg)
+    stock_infos[#stock_infos + 1] = tostring(msg)
+  end,
   error = function() end,
   warn = function(msg)
     stock_warns[#stock_warns + 1] = tostring(msg)
@@ -438,6 +441,11 @@ for _, w in ipairs(stock_warns) do
   end
 end
 ok(#schema_warns == 0, "stock ab.setup() produces zero profile schema warnings in :checkhealth agent-buffer (got: " .. table.concat(schema_warns, "; ") .. ")")
+local info_joined = table.concat(stock_infos, "\n")
+ok(
+  info_joined:find("AgentBufferSendEsc", 1, true) ~= nil,
+  ":checkhealth agent-buffer documents dialog heuristic override and <Plug>(AgentBufferSendEsc) fallback"
+)
 
 -- 16) 默认 profile 优先选本机可运行的 profile，不可运行报错时提示本机可用列表
 ab.setup({

@@ -190,7 +190,10 @@ press `i`/`a` in the Agent window to re-enter its input box.
 
 **Smart `<Esc>`**: dialogs and menus inside an Agent (session pickers, settings, model selection, …) also close
 with `<Esc>`. While such a dialog is open the Agent cannot take input anyway, so for built-in profiles the
-plugin sends `<Esc>` to the Agent when it recognizes a dialog, and returns to Normal otherwise:
+plugin sends `<Esc>` to the Agent when it recognizes a dialog, and returns to Normal otherwise.
+
+<details>
+<summary>Built-in dialog detection rules & custom profile fields (also in <code>:help agent-buffer-options</code>)</summary>
 
 | Profile | How a dialog is recognized |
 |---|---|
@@ -217,11 +220,14 @@ profiles = {
 }
 ```
 
+</details>
+
 Patterns are validated when the buffer is opened: a broken `dialog_pattern` / `ready_pattern` is dropped with a
 warning instead of throwing on every `<Esc>`, and `:checkhealth agent-buffer` lists it (along with misspelled
 profile keys, which are otherwise silently ignored).
 
-If a dialog is not recognized, map `<Plug>(AgentBufferSendEsc)` (Terminal Mode) to send `<Esc>` manually.
+If a dialog is not recognized (e.g. after a CLI UI update), override the profile's dialog fields or map
+`<Plug>(AgentBufferSendEsc)` (Terminal Mode) to send `<Esc>` manually.
 Set `map_esc = false` to restore native behavior (leave with `<C-\><C-n>` or `<Plug>(AgentBufferTermNormal)`).
 
 ## Commands
@@ -399,7 +405,8 @@ vim.keymap.set("t", "<Esc><Esc>", "<Plug>(AgentBufferTermNormal)", { remap = tru
 vim.keymap.set("t", "<C-]>", "<Plug>(AgentBufferSendEsc)", { remap = true })        -- optional: send Esc to the Agent
 ```
 
-### Multi-Agent binding example
+<details>
+<summary>Multi-Agent binding example (3-key <code>&lt;leader&gt;a</code> + action + agent scheme)</summary>
 
 With several Agent profiles, a two-level "action + agent" scheme is the least effort:
 `<leader>a` + action + agent. Actions `v`/`s`/`t`/`f` = vertical split / horizontal split / new tab / current
@@ -444,6 +451,8 @@ end
 -- Send-type actions use <Plug> (agent-agnostic; goes to the current / most recently focused running Agent)
 vim.keymap.set("x", "<leader>aa", "<Plug>(AgentBufferSendVisual)", { remap = true })
 ```
+
+</details>
 
 ## Buffer metadata and events
 
