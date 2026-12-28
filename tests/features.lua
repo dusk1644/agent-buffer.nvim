@@ -280,7 +280,11 @@ if copied_other then
   vim.cmd("cd " .. vim.fn.fnameescape(other_dir))
   local resolved = config.resolve_cmd("./" .. probe_name, probe_dir)
   local function norm(p)
-    return p and vim.fn.fnamemodify(p, ":p"):gsub("\\", "/") or ""
+    if not p then
+      return ""
+    end
+    local real = (vim.uv and vim.uv.fs_realpath(p)) or p
+    return vim.fn.fnamemodify(real, ":p"):gsub("\\", "/")
   end
   ok(norm(resolved) == norm(probe_path), "resolve_cmd prefers the job cwd over Neovim's cwd")
   vim.cmd("cd " .. vim.fn.fnameescape(old_cwd))
