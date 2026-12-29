@@ -14,6 +14,72 @@ local cleanup_wired = false
 -- Buffers intentionally stopped via :AgentBufferRestart / :AgentBufferKill keep their output buffer
 -- even when close_on_exit = "always".
 local intentional_stops = {}
+-- Generic environment variables injected into spawned/opened agent processes (configured by callers via set_env).
+local extra_env = {}
+
+---Set (replace by default, or merge when `opts.merge == true`) generic environment variables
+---passed to every launched Agent process. In merge mode, `vim.NIL` deletes an existing key.
+---@param map table<string, any>|nil
+---@param opts? { merge?: boolean }
+function M.set_env(map, opts)
+  if not (type(opts) == "table" and opts.merge == true) then
+    extra_env = {}
+  end
+  if type(map) == "table" then
+    for k, v in pairs(map) do
+      if type(k) == "string" and k ~= "" then
+        if v == vim.NIL then
+          extra_env[k] = nil
+        elseif v ~= nil then
+          extra_env[k] = tostring(v)
+        end
+      end
+    end
+  end
+end
+
+---Return a deep copy of the current global extra environment variables.
+---@return table<string, string>
+function M.get_env()
+  return vim.deepcopy(extra_env)
+end
+
+---Return a copy of `cmd` with known session-resume flags removed so `fresh = true` spawns
+---guarantee an isolated context even when the profile defaults to resuming prior sessions.
+---@param cmd string[]
+---@return string[]
+local function strip_resume_flags(cmd)
+  local out = { cmd[1] }
+  local i = 2
+  while i <= #cmd do
+    local arg = tostring(cmd[i] or "")
+    local low = arg:lower()
+    local next_arg = tostring(cmd[i + 1] or "")
+    -- Bare `-c` is a boolean continue flag (`claude -c`, `agy -c`) taking no positional arg;
+    -- when followed by a non-flag value (`codex -c k=v`, `nvim -c "lua ..."`, `sh -c "..."`), preserve it.
+    local is_bare_continue = low == "-c" and (next_arg == "" or next_arg:match("^%-") ~= nil)
+    if is_bare_continue
+      or low == "-r"
+      or low == "--continue"
+      or low == "--resume"
+      or low == "resume"
+      or low == "--last"
+      or low:match("^%-%-resume=")
+      or low:match("^%-%-continue=")
+    then
+      -- Skip resume flag (and its immediate non-flag session-id argument for `-r <id>` / `--resume <id>` / `resume <id>`)
+      if (low == "-r" or low == "--resume" or low == "--continue" or low == "resume") and next_arg ~= "" and not next_arg:match("^%-") then
+        i = i + 2
+      else
+        i = i + 1
+      end
+    else
+      out[#out + 1] = arg
+      i = i + 1
+    end
+  end
+  return out
+end
 
 local function notify(msg, level)
   vim.notify("agent-buffer: " .. msg, level or vim.log.levels.INFO)
@@ -111,13 +177,32 @@ local function on_job_exit(bufnr, token, profile_name, code)
         if not vim.api.nvim_buf_is_valid(bufnr) then
           return
         end
-        for _, win in ipairs(vim.api.nvim_list_wins()) do
-          if vim.api.nvim_win_get_buf(win) == bufnr and #vim.api.nvim_list_wins() > 1 then
-            pcall(vim.api.nvim_win_close, win, false)
+        local function normal_wins(tab)
+          local count = 0
+          for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+            if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_config(w).relative == "" then
+              count = count + 1
+            end
+          end
+          return count
+        end
+        for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+          for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+            if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+              if normal_wins(tab) > 1 or #vim.api.nvim_list_tabpages() > 1 then
+                pcall(vim.api.nvim_win_close, win, false)
+              end
+            end
           end
         end
-        pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
+        if vim.api.nvim_buf_is_valid(bufnr) then
+          pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
+        end
         state.clear(bufnr)
+        vim.api.nvim_exec_autocmds("User", {
+          pattern = "AgentBufferClosed",
+          data = { bufnr = bufnr, profile = profile_name, exit_code = code },
+        })
       end)
     end
   else
@@ -158,8 +243,24 @@ function M.start_job_in_buffer(bufnr, profile_name, cwd_override, job_opts)
   end
   local cmd = vim.deepcopy(profile.cmd)
   cmd[1] = exe
+  if job_opts.fresh == true then
+    cmd = strip_resume_flags(cmd)
+  end
   local token = ("%d-%d"):format(bufnr, vim.uv and vim.uv.hrtime() or (os.time() * 1000))
-  local env = vim.tbl_extend("force", {}, profile.env or {}, message.env(token))
+  local session_id = ("%s-%s"):format(profile_name, token)
+  local env = vim.tbl_extend(
+    "force",
+    {},
+    extra_env,
+    profile.env or {},
+    type(job_opts.env) == "table" and job_opts.env or {},
+    message.env(token)
+  )
+  env.AGENT_BUFFER_PROFILE = profile_name
+  env.AGENT_BUFFER_SESSION_ID = session_id
+  if job_opts.fresh == true then
+    env.AGENT_BUFFER_FRESH = "1"
+  end
   if job_opts.parent_label then
     env.AGENT_BUFFER_PARENT = job_opts.parent_label
   end
@@ -182,6 +283,8 @@ function M.start_job_in_buffer(bufnr, profile_name, cwd_override, job_opts)
     profile = profile_name,
     job_id = job_id,
     token = token,
+    session_id = session_id,
+    fresh = job_opts.fresh == true,
     status = "running",
     exit_code = nil,
     cwd = cwd,
@@ -312,11 +415,13 @@ function M.restart(api, opts)
   return new_bufnr
 end
 
-function M.kill()
-  local bufnr = vim.api.nvim_get_current_buf()
+function M.kill(opts)
+  local bufnr = (type(opts) == "table" and type(opts.bufnr) == "number" and opts.bufnr)
+    or (type(opts) == "number" and opts)
+    or vim.api.nvim_get_current_buf()
   local meta = state.get(bufnr)
   if not meta or not meta.job_id then
-    notify("no running agent job in current buffer", vim.log.levels.WARN)
+    notify("no running agent job in target buffer", vim.log.levels.WARN)
     return false
   end
   if meta.status ~= "running" then

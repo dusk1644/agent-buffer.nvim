@@ -24,6 +24,8 @@ M.send_esc = io_mod.send_esc
 M.send_keys = io_mod.send_keys
 M.read = io_mod.read
 M.kill = lifecycle.kill
+M.set_env = lifecycle.set_env
+M.get_env = lifecycle.get_env
 
 function M.open(profile_name, opts)
   opts = opts or {}
@@ -54,16 +56,29 @@ function M.open(profile_name, opts)
     if config.options.auto_insert then
       vim.cmd.startinsert()
     end
+    if type(opts.prompt) == "string" and opts.prompt ~= "" then
+      local prompt = message.sanitize(opts.prompt)
+      if prompt:find("%S") then
+        io_mod.send(prompt, { bufnr = existing, submit = opts.submit == true })
+      end
+    end
     return existing
   end
 
-  return lifecycle.create_buffer(M, profile_name, opts.smods)
+  local bufnr = lifecycle.create_buffer(M, profile_name, opts.smods, opts.cwd)
+  if bufnr and type(opts.prompt) == "string" and opts.prompt ~= "" then
+    local prompt = message.sanitize(opts.prompt)
+    if prompt:find("%S") then
+      io_mod.send_when_ready(M, bufnr, prompt, opts.submit == true)
+    end
+  end
+  return bufnr
 end
 
 function M.new(profile_name, opts)
   opts = opts or {}
   profile_name = profile_name or config.options.default_profile
-  return lifecycle.create_buffer(M, profile_name, opts.smods)
+  return lifecycle.create_buffer(M, profile_name, opts.smods, opts.cwd)
 end
 
 function M.restart(opts)
@@ -105,7 +120,7 @@ end
 ---Public runtime status snapshot for an Agent buffer (nil if not an agent buffer).
 ---Preferred integration API for statusline, workflow, and product layers.
 ---@param bufnr? integer
----@return { bufnr: integer, profile: string, status: string, running: boolean, exit_code?: integer, cwd?: string, started_at?: integer }|nil
+---@return { bufnr: integer, profile: string, session_id?: string, fresh: boolean, status: string, running: boolean, exit_code?: integer, cwd?: string, started_at?: integer, focused_at?: integer }|nil
 function M.status(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if type(bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(bufnr) then
@@ -118,6 +133,8 @@ function M.status(bufnr)
   return {
     bufnr = bufnr,
     profile = info.profile,
+    session_id = info.session_id,
+    fresh = info.fresh == true,
     status = info.status,
     running = info.status == "running",
     exit_code = info.exit_code,
@@ -173,6 +190,8 @@ function M.list()
     out[#out + 1] = {
       bufnr = entry.bufnr,
       profile = info.profile,
+      session_id = info.session_id,
+      fresh = info.fresh == true,
       job_id = info.job_id,
       status = info.status,
       exit_code = info.exit_code,
@@ -216,6 +235,8 @@ function M.spawn(profile_name, opts)
   local ok, res = pcall(vim.api.nvim_buf_call, bufnr, function()
     local job_id, err = lifecycle.start_job_in_buffer(bufnr, profile_name, opts.cwd, {
       focus = false,
+      fresh = opts.fresh == true,
+      env = opts.env,
       parent_label = parent and message.label(parent) or nil,
       report_to = parent,
     })
@@ -230,12 +251,19 @@ function M.spawn(profile_name, opts)
 
   if is_visible then
     local ok_open = pcall(function()
-      local placeholder = window.open_for({ vertical = true })
-      local win = vim.api.nvim_get_current_win()
-      window.remember_sidescrolloff(win)
-      vim.api.nvim_set_current_buf(bufnr)
-      window.sync_sidescrolloff(win)
-      window.delete_placeholder(placeholder)
+      if type(opts.win) == "number" and vim.api.nvim_win_is_valid(opts.win) then
+        vim.api.nvim_set_current_win(opts.win)
+        window.remember_sidescrolloff(opts.win)
+        vim.api.nvim_win_set_buf(opts.win, bufnr)
+        window.sync_sidescrolloff(opts.win)
+      else
+        local placeholder = window.open_for({ vertical = true })
+        local win = vim.api.nvim_get_current_win()
+        window.remember_sidescrolloff(win)
+        vim.api.nvim_set_current_buf(bufnr)
+        window.sync_sidescrolloff(win)
+        window.delete_placeholder(placeholder)
+      end
     end)
     if not ok_open then
       notify(
@@ -286,6 +314,45 @@ end
 
 function M.runnable_profiles()
   return config.runnable_profiles()
+end
+
+---Resolve a CLI executable through agent-buffer's platform-aware PATH resolver.
+---@param cmd string
+---@param cwd? string
+---@return string|nil
+function M.resolve_cmd(cmd, cwd)
+  return config.resolve_cmd(cmd, cwd)
+end
+
+---Register a CLI Agent profile if not already present (never overwrites an existing profile).
+---@param name string
+---@param spec { cmd: string[], cwd?: string, env?: table }
+---@return boolean
+function M.ensure_profile(name, spec)
+  if type(name) ~= "string" or name == "" or type(spec) ~= "table" or type(spec.cmd) ~= "table" or #spec.cmd == 0 then
+    return false
+  end
+  config.options = config.options or {}
+  config.options.profiles = config.options.profiles or {}
+  if not config.options.profiles[name] then
+    config.options.profiles[name] = vim.deepcopy(spec)
+  end
+  return true
+end
+
+---Update the active default profile through the public API.
+---@param name string
+---@return boolean
+function M.set_default_profile(name)
+  if type(name) ~= "string" or name == "" then
+    return false
+  end
+  local map = config.options and config.options.profiles
+  if type(map) ~= "table" or type(map[name]) ~= "table" then
+    return false
+  end
+  config.options.default_profile = name
+  return true
 end
 
 function M.setup(opts)

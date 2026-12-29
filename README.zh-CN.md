@@ -338,17 +338,22 @@ ab.send_command("text", opts)      -- :AgentBufferSend 的底层实现
 ab.tell(target, text, { submit, force }) -- 给另一个 Agent 发消息（profile、"bufnr:N" 或 "claude@3"）
 ab.read(bufnr, { lines })          -- 读该 Buffer 最近的终端输出
 ab.send_keys(bufnr, "esc")         -- 发一个逻辑按键（esc / ctrl-c / ctrl-d / enter / tab / backspace / up / down / up-app / down-app）
-ab.spawn("codex", { prompt = "审一下改动", cwd = "../repo", visible = false }) -- 派生一个 helper Agent
+ab.spawn("codex", { prompt = "审一下改动", cwd = "../repo", visible = false, win = nil, fresh = false, env = nil }) -- 派生 helper Agent（`win` 挂载到已有窗口；`fresh = true` 剥离续聊参数并设置 AGENT_BUFFER_FRESH=1）
+ab.set_env({ MY_VAR = "value" }, { merge = false }) -- 设置全局 Agent 环境变量（默认整表替换；传 `{ merge = true }` 合并，值为 `vim.NIL` 删除该键）
+ab.get_env()                       -- 返回当前全局额外环境变量的深拷贝
+ab.set_default_profile("claude")   -- 通过公开 API 切换当前默认 profile
 ab.open_current_file()             -- 垂直分屏打开 Agent，并把当前文件路径作为上下文发送（Agent 自行处理）
 ab.scroll("up", { silent })        -- 把滚轮事件转发给 Agent（滚动其自身历史）
 ab.send_esc()                      -- 把裸 Esc 发给 Agent（关闭其弹窗）
 ab.is_agent_buffer(bufnr)          -- 判断某 Buffer 是否为 Agent Buffer
-ab.status(bufnr)                   -- 公开运行态快照：{ bufnr, profile, status, running, exit_code, cwd, started_at }
+ab.status(bufnr)                   -- 公开运行态快照：{ bufnr, profile, session_id, fresh, status, running, exit_code, cwd, started_at }
 ab.profiles()                      -- 返回所有已配置 profile 名称的有序列表
 ab.profile(name)                   -- 返回指定 profile 的只读副本（含 cmd / cwd 等），不存在时返回 nil
+ab.ensure_profile(name, spec)      -- 仅当 profile 尚未配置时注册它（绝不覆盖已有配置）
+ab.resolve_cmd(cmd, cwd)           -- 按平台感知的 PATH 规则解析可执行文件（Windows 自动匹配 .exe/.cmd）
 ab.runnable_profiles()             -- 返回当前 PATH 上可运行的 profile 名称列表
 ab.config_files(profile_name)      -- 返回 profile 声明的 CLI 配置文件元数据（不传则返回全部）
-ab.list()                          -- 快照：{ bufnr, profile, job_id, status, exit_code, cwd, started_at }[]
+ab.list()                          -- 快照：{ bufnr, profile, session_id, fresh, job_id, status, exit_code, cwd, started_at }[]
 ```
 
 `restart` 沿用旧 Buffer 创建时的工作目录；之后再 `:cd` 不会把重启后的 Agent 带到新目录。
@@ -430,6 +435,8 @@ local info = require("agent-buffer").status(bufnr)
 -- {
 --   bufnr = 5,
 --   profile = "pi",
+--   session_id = "pi-5-12948504000", -- 每次启动唯一的会话标识（同时导出为 AGENT_BUFFER_SESSION_ID）
+--   fresh = false,                   -- 通过 spawn(..., { fresh = true }) 隔离启动时为 true
 --   status = "running", -- "running" | "exited"
 --   running = true,
 --   exit_code = nil,    -- 退出时设置
@@ -440,7 +447,7 @@ local info = require("agent-buffer").status(bufnr)
 
 为兼容轻量状态栏插件，同时保留 `vim.b[bufnr].agent_buffer` 只读镜像。
 
-并触发 `User AgentBufferOpen` / `User AgentBufferExit` 自动命令事件（详情在 `event.data`）。
+并触发 `User AgentBufferOpen` / `User AgentBufferExit` / `User AgentBufferClosed`（`close_on_exit` 自动清理已退出 Buffer 时触发）自动命令事件（详情在 `event.data`），同时向每个 Agent 进程导出 `AGENT_BUFFER_PROFILE` 与 `AGENT_BUFFER_SESSION_ID`（`fresh = true` 时附加 `AGENT_BUFFER_FRESH=1`）。
 statusline、bufferline 等插件可基于这些自行集成。
 
 ## 文件变更检测

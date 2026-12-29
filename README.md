@@ -368,17 +368,22 @@ ab.send_command("text", opts)     -- backing implementation of :AgentBufferSend
 ab.tell(target, text, { submit, force }) -- message another agent (profile, "bufnr:N" or "claude@3")
 ab.read(bufnr, { lines })         -- the buffer's recent terminal output as text
 ab.send_keys(bufnr, "esc")        -- one logical key (esc, ctrl-c, ctrl-d, enter, tab, backspace, up, down, up-app, down-app)
-ab.spawn("codex", { prompt = "review the diff", cwd = "../repo", visible = false }) -- start a helper agent
+ab.spawn("codex", { prompt = "review the diff", cwd = "../repo", visible = false, win = nil, fresh = false, env = nil }) -- start a helper agent (`win` mounts into an existing window; `fresh = true` strips resume flags & sets AGENT_BUFFER_FRESH=1)
+ab.set_env({ MY_VAR = "value" }, { merge = false }) -- set global env vars for launched Agents (replaces all by default; pass `{ merge = true }` to merge, `vim.NIL` to delete a key)
+ab.get_env()                      -- deep copy of current global extra environment variables
+ab.set_default_profile("claude")  -- update active default profile through the public API
 ab.open_current_file()            -- open an Agent in a vertical split and send the current file path as context
 ab.scroll("up", { silent })       -- forward a mouse-wheel event to the Agent (scroll its own history)
 ab.send_esc()                     -- send a literal Esc to the Agent (close its dialog)
 ab.is_agent_buffer(bufnr)         -- true when the buffer is an Agent buffer
-ab.status(bufnr)                  -- public runtime status snapshot: { bufnr, profile, status, running, exit_code, cwd, started_at }
+ab.status(bufnr)                  -- public runtime status snapshot: { bufnr, profile, session_id, fresh, status, running, exit_code, cwd, started_at }
 ab.profiles()                     -- sorted list of all configured profile names
 ab.profile(name)                  -- read-only copy of a configured profile descriptor (cmd, cwd, ...) or nil
+ab.ensure_profile(name, spec)     -- register a profile if not already configured (never overwrites existing)
+ab.resolve_cmd(cmd, cwd)          -- resolve a CLI executable via platform-aware PATH lookup (Windows .exe/.cmd)
 ab.runnable_profiles()            -- sorted list of profiles whose command is executable on PATH
 ab.config_files(profile_name)     -- declared CLI config descriptors from profiles (all profiles if omitted)
-ab.list()                         -- snapshot: { bufnr, profile, job_id, status, exit_code, cwd, started_at }[]
+ab.list()                         -- snapshot: { bufnr, profile, session_id, fresh, job_id, status, exit_code, cwd, started_at }[]
 ```
 
 `restart` keeps the working directory the old buffer was created in; a later `:cd` does not move the
@@ -463,6 +468,8 @@ local info = require("agent-buffer").status(bufnr)
 -- {
 --   bufnr = 5,
 --   profile = "pi",
+--   session_id = "pi-5-12948504000", -- unique per launched process (also exported as AGENT_BUFFER_SESSION_ID)
+--   fresh = false,                   -- true when launched via spawn(..., { fresh = true })
 --   status = "running", -- "running" | "exited"
 --   running = true,
 --   exit_code = nil,    -- set on exit
@@ -473,7 +480,7 @@ local info = require("agent-buffer").status(bufnr)
 
 For backward compatibility with simple buffer-local statuslines, a read-only mirror is also kept on `vim.b[bufnr].agent_buffer`.
 
-And fires `User AgentBufferOpen` / `User AgentBufferExit` autocommand events (details in `event.data`).
+And fires `User AgentBufferOpen` / `User AgentBufferExit` / `User AgentBufferClosed` (when `close_on_exit` removes a finished buffer) autocommand events (details in `event.data`), while exporting `AGENT_BUFFER_PROFILE` and `AGENT_BUFFER_SESSION_ID` (plus `AGENT_BUFFER_FRESH=1` for `fresh = true` spawns) into every launched Agent process.
 statusline, bufferline, and similar plugins can integrate based on these.
 
 ## File change detection

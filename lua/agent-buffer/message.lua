@@ -295,6 +295,7 @@ function M.handle(req)
       prompt = req.text,
       submit = req.submit,
       visible = req.visible,
+      fresh = req.fresh ~= false,
       parent_token = req.token,
     })
     return bufnr and { ok = true, name = M.label(bufnr) } or { ok = false, err = err }

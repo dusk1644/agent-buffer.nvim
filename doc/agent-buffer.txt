@@ -64,7 +64,13 @@ Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
   ab.setup(opts)                     Configure defaults and merge profiles
   ab.open(profile, opts)             Reuse latest live buffer or create new
   ab.new(profile, opts)              Always spawn a new Agent buffer
-  ab.spawn(profile, opts)            Spawn hidden or visible helper Agent
+  ab.spawn(profile, opts)            Spawn helper Agent (`visible`, `win`,
+                                     `fresh` session isolation, `env`, `cwd`)
+  ab.set_env(map, opts)              Set global env vars for launched Agents
+                                     (replaces by default; `{ merge = true }`
+                                     merges keys, `vim.NIL` deletes a key)
+  ab.get_env()                       Deep copy of global extra env vars
+  ab.set_default_profile(name)       Update active default profile name
   ab.restart(opts)                   Restart current Agent profile
   ab.kill()                          Stop current Agent process
   ab.send(text, opts)                Send text (bracketed paste) to Agent
@@ -80,8 +86,10 @@ Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
                                      Build terminal scroll escape sequence
   ab.open_current_file(opts)         Open vertical Agent and send file path
   ab.is_agent_buffer(bufnr)          Return true if buffer is an Agent buffer
-  ab.status(bufnr)                   Public runtime status snapshot or nil
+  ab.status(bufnr)                   Runtime snapshot (`bufnr`, `profile`,
+                                     `session_id`, `fresh`, `status`, ...)
   ab.list()                          List all tracked Agent buffer snapshots
+                                     (same `session_id` and `fresh` fields)
   ab.profiles()                      Sorted list of configured profile names
   ab.profile(name)                   Read-only copy of a profile descriptor
   ab.runnable_profiles()             Sorted runnable profile names + default
@@ -90,8 +98,11 @@ Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
 ==============================================================================
 5. INTER-AGENT CLI                                          *agent-buffer-cli*
 
-Every spawned Agent receives `AGENT_BUFFER_CLI`, `AGENT_BUFFER_ADDR`, and
-`AGENT_BUFFER_TOKEN` in its environment:
+Every spawned Agent receives `AGENT_BUFFER_CLI`, `AGENT_BUFFER_ADDR`,
+`AGENT_BUFFER_TOKEN`, `AGENT_BUFFER_PROFILE`, and `AGENT_BUFFER_SESSION_ID`
+(plus `AGENT_BUFFER_FRESH=1` when spawned with `fresh = true`) in its
+environment. Autocmd events fired: `User AgentBufferOpen`,
+`User AgentBufferExit`, and `User AgentBufferClosed`.
 
   "$AGENT_BUFFER_CLI" list
   "$AGENT_BUFFER_CLI" whoami

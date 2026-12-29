@@ -140,4 +140,12 @@ vim.wait(200)
 local after = vim.api.nvim_buf_get_lines(filebuf, 0, 1, false)[1]
 ok(after == "LOCAL", "modified buffer not overwritten by checktime")
 
+-- 6) Public resolve_cmd & ensure_profile APIs
+ok(type(ab.resolve_cmd) == "function", "resolve_cmd exposed on public API")
+ok(ab.resolve_cmd(is_win and "cmd.exe" or "sh") ~= nil, "resolve_cmd finds system shell executable")
+ok(ab.ensure_profile("dynamic_demo", { cmd = short_cmd }) == true, "ensure_profile registers new profile")
+ok(ab.profile("dynamic_demo") ~= nil, "newly registered profile readable via ab.profile()")
+ok(ab.ensure_profile("default", { cmd = { "should_not_override" } }) == true, "ensure_profile keeps existing profile intact")
+ok(ab.profile("default").cmd[1] == short_cmd[1], "existing profile cmd was not overwritten")
+
 finalize()

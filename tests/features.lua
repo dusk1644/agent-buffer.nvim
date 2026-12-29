@@ -516,6 +516,144 @@ if sc_buf and vim.api.nvim_buf_is_valid(sc_buf) then
   end, 50)
 end
 
+-- 18) fresh 会话隔离、通用 set_env/get_env、spawn(..., { win })、set_default_profile 与 AgentBufferClosed
+local cap_jobs = {}
+local orig_js = vim.fn.jobstart
+vim.fn.jobstart = function(cmd, jopts)
+  cap_jobs[#cap_jobs + 1] = { cmd = vim.deepcopy(cmd), opts = vim.deepcopy(jopts) }
+  return 500 + #cap_jobs
+end
+ab.setup({
+  profiles = {
+    res = { cmd = { "nvim", "resume", "sess-99", "-r", "short-id", "--continue", "--resume", "abc", "-c", "model=high", "--last" } },
+    plain = { cmd = { "nvim", "--version" } },
+  },
+  default_profile = "plain",
+})
+ok(ab.set_default_profile("res") == true, "set_default_profile updates existing profile")
+ok(ab.set_default_profile("no_such_profile") == false, "set_default_profile rejects unknown profile")
+ab.set_env({ KEEP_ME = "1", DROP_ME = "old" })
+ab.set_env({ ADDED = "2", DROP_ME = vim.NIL }, { merge = true })
+local env_copy = ab.get_env()
+ok(env_copy.KEEP_ME == "1" and env_copy.ADDED == "2" and env_copy.DROP_ME == nil,
+  "set_env({ merge = true }) preserves existing keys and removes vim.NIL keys")
+env_copy.KEEP_ME = "mutated"
+ok(ab.get_env().KEEP_ME == "1", "get_env returns an isolated copy")
+
+vim.cmd("vsplit")
+local target_w = vim.api.nvim_get_current_win()
+local wins_before_mount = #vim.api.nvim_list_wins()
+local f1 = ab.spawn("res", { fresh = true, visible = true, win = target_w, env = { ROLE_TAG = "a" } })
+local f2 = ab.spawn("res", { fresh = true, visible = false, env = { ROLE_TAG = "b" } })
+vim.fn.jobstart = orig_js
+
+ok(#vim.api.nvim_list_wins() == wins_before_mount and vim.api.nvim_win_get_buf(target_w) == f1,
+  "spawn({ visible = true, win = target_w }) mounts in target window without opening an extra split")
+local fcmd = table.concat(cap_jobs[1].cmd, " ")
+ok(fcmd:find("resume", 1, true) == nil and fcmd:find("sess-99", 1, true) == nil
+  and fcmd:find("-r", 1, true) == nil and fcmd:find("short-id", 1, true) == nil
+  and fcmd:find("--continue", 1, true) == nil and fcmd:find("abc", 1, true) == nil
+  and fcmd:find("--last", 1, true) == nil and fcmd:find("-c model=high", 1, true) ~= nil,
+  "fresh=true strips resume/<id>/-r/<id>/--continue/--resume/--last while preserving -c k=v")
+local e1, e2 = cap_jobs[1].opts.env, cap_jobs[2].opts.env
+ok(e1.KEEP_ME == "1" and e1.ROLE_TAG == "a" and e1.AGENT_BUFFER_FRESH == "1" and e1.AGENT_BUFFER_PROFILE == "res",
+  "spawn merges global set_env, per-spawn env, AGENT_BUFFER_PROFILE, and AGENT_BUFFER_FRESH")
+ok(type(e1.AGENT_BUFFER_SESSION_ID) == "string" and e1.AGENT_BUFFER_SESSION_ID ~= e2.AGENT_BUFFER_SESSION_ID,
+  "distinct AGENT_BUFFER_SESSION_ID per spawned session")
+local st1 = ab.status(f1)
+ok(st1 and st1.fresh == true and st1.session_id == e1.AGENT_BUFFER_SESSION_ID,
+  "status() exposes session_id and fresh")
+local list_hit = nil
+for _, item in ipairs(ab.list()) do
+  if item.bufnr == f1 then list_hit = item end
+end
+ok(list_hit and list_hit.fresh == true and list_hit.session_id == e1.AGENT_BUFFER_SESSION_ID,
+  "list() matches status() session_id and fresh fields")
+ab.set_env(nil)
+pcall(vim.api.nvim_buf_delete, f1, { force = true })
+pcall(vim.api.nvim_buf_delete, f2, { force = true })
+
+-- AgentBufferClosed fires when close_on_exit removes an exited Agent buffer,
+-- and closes the Agent window even when the only other window in the tab is a sidebar (e.g. NvimTree).
+local closed_ev = nil
+local cg = vim.api.nvim_create_augroup("ab_test_closed_ev", { clear = true })
+vim.api.nvim_create_autocmd("User", {
+  group = cg,
+  pattern = "AgentBufferClosed",
+  callback = function(ev) closed_ev = ev.data end,
+})
+ab.setup({
+  profiles = { fail = { cmd = fail_cmd } },
+  default_profile = "fail",
+  close_on_exit = "always",
+  auto_insert = false,
+})
+vim.cmd("tabnew")
+local sb_buf = vim.api.nvim_create_buf(false, true)
+vim.bo[sb_buf].buftype = "nofile"
+vim.bo[sb_buf].filetype = "NvimTree"
+vim.api.nvim_set_current_buf(sb_buf)
+local sb_win = vim.api.nvim_get_current_win()
+vim.wo[sb_win].winfixwidth = true
+local cb_buf = ab.open("fail", { smods = { vertical = true } })
+local agent_win_sb = vim.api.nvim_get_current_win()
+ok(#vim.api.nvim_tabpage_list_wins(0) == 2 and agent_win_sb ~= sb_win, "Agent opened beside sidebar window")
+vim.wait(3000, function() return closed_ev ~= nil end, 50)
+pcall(vim.api.nvim_del_augroup_by_id, cg)
+ok(closed_ev ~= nil and closed_ev.bufnr == cb_buf and closed_ev.profile == "fail",
+  "User AgentBufferClosed fires with bufnr and profile after close_on_exit")
+ok(not vim.api.nvim_win_is_valid(agent_win_sb),
+  "close_on_exit closes exited Agent window beside sidebar without leaving an empty window")
+pcall(vim.cmd, "tabclose!")
+
+-- ab.open({ prompt }) queues initial prompt delivery via send_when_ready
+ab.setup({
+  profiles = { long = { cmd = long_cmd, ready_pattern = "NEVER_MATCH_OPEN_PROMPT" } },
+  default_profile = "long",
+  close_on_exit = false,
+  auto_insert = false,
+  ready_delay_ms = 50,
+  ready_timeout_ms = 200,
+})
+local orig_send_prompt = ab.send
+local queued_prompt = nil
+ab.send = function(text, sopts)
+  queued_prompt = { text = text, submit = sopts and sopts.submit }
+  return true
+end
+local prompt_buf = ab.open("long", { prompt = "check ready prompt", submit = false })
+ok(prompt_buf ~= nil, "ab.open with opts.prompt returns buffer")
+vim.wait(1500, function() return queued_prompt ~= nil end, 20)
+ab.send = orig_send_prompt
+ok(queued_prompt ~= nil and queued_prompt.text == "check ready prompt" and queued_prompt.submit == false,
+  "ab.open({ prompt }) delivers initial prompt via ready gate")
+if prompt_buf and vim.api.nvim_buf_is_valid(prompt_buf) then
+  pcall(vim.api.nvim_buf_delete, prompt_buf, { force = true })
+end
+
+-- ab.open/ab.new honor opts.cwd and ab.kill({ bufnr = b }) stops a background buffer from another window
+local custom_cwd = vim.fn.tempname()
+vim.fn.mkdir(custom_cwd, "p")
+ab.setup({
+  profiles = { sleeper = { cmd = long_cmd } },
+  default_profile = "sleeper",
+  close_on_exit = false,
+  auto_insert = false,
+})
+local cwd_buf = ab.open("sleeper", { cwd = custom_cwd })
+local cwd_st = ab.status(cwd_buf)
+ok(cwd_st and cwd_st.cwd == custom_cwd, "ab.open honors opts.cwd")
+vim.cmd("enew")
+local killed_bg = ab.kill({ bufnr = cwd_buf })
+ok(killed_bg == true, "ab.kill({ bufnr = target }) stops running agent from another buffer")
+vim.wait(1500, function()
+  local st = ab.status(cwd_buf)
+  return st and st.status == "exited"
+end, 40)
+ok(ab.status(cwd_buf) and ab.status(cwd_buf).status == "exited", "background agent transitioned to exited after ab.kill({ bufnr })")
+pcall(vim.api.nvim_buf_delete, cwd_buf, { force = true })
+vim.fn.delete(custom_cwd, "rf")
+
 if #failures == 0 then
   print(("features: ALL %d PASSED"):format(passed))
   vim.cmd("qa!")
