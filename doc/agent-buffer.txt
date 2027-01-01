@@ -75,6 +75,7 @@ Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
   ab.kill()                          Stop current Agent process
   ab.send(text, opts)                Send text (bracketed paste) to Agent
   ab.send_line(opts)                 Send current line to target Agent
+  ab.get_visual_selection()          Read active/last Visual or Select region
   ab.send_visual(opts)               Send Visual selection to target Agent
   ab.send_command(args, cmd)         Backing handler for `:AgentBufferSend`
   ab.tell(target, text, opts)        Send message to another Agent buffer
@@ -86,12 +87,16 @@ Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
                                      Build terminal scroll escape sequence
   ab.open_current_file(opts)         Open vertical Agent and send file path
   ab.is_agent_buffer(bufnr)          Return true if buffer is an Agent buffer
+  ab.mark_focused(bufnr)             Record Agent buffer as most recently focused
   ab.status(bufnr)                   Runtime snapshot (`bufnr`, `profile`,
-                                     `session_id`, `fresh`, `status`, ...)
+                                     `session_id`, `fresh`, `status`, `busy`,
+                                     `last_output_at`, ...)
   ab.list()                          List all tracked Agent buffer snapshots
                                      (same `session_id` and `fresh` fields)
   ab.profiles()                      Sorted list of configured profile names
   ab.profile(name)                   Read-only copy of a profile descriptor
+  ab.ensure_profile(name, spec)      Register profile only if not configured
+  ab.resolve_cmd(cmd, cwd)           Platform-aware executable lookup on PATH
   ab.runnable_profiles()             Sorted runnable profile names + default
   ab.config_files(profile_name)      Declared custom profile `config_files`
 
@@ -102,6 +107,7 @@ Every spawned Agent receives `AGENT_BUFFER_CLI`, `AGENT_BUFFER_ADDR`,
 `AGENT_BUFFER_TOKEN`, `AGENT_BUFFER_PROFILE`, and `AGENT_BUFFER_SESSION_ID`
 (plus `AGENT_BUFFER_FRESH=1` when spawned with `fresh = true`) in its
 environment. Autocmd events fired: `User AgentBufferOpen`,
+`User AgentBufferActivity` (`data.busy = true|false`),
 `User AgentBufferExit`, and `User AgentBufferClosed`.
 
   "$AGENT_BUFFER_CLI" list
@@ -127,7 +133,8 @@ Profile fields:
   `input_marker`    Cursor-left input border string(s) for dialog detection
   `dialog_hint`     Bottom-5-lines substring(s) for dialog detection
   `dialog_pattern`  Visible-screen Lua pattern(s) for dialog detection
-  `ready_pattern`   Lua pattern for `open_current_file` / `spawn` readiness
+  `ready_pattern`   Lua pattern(s) for `open_current_file` / `spawn` readiness
+  `submit_delay_ms` Per-profile pause between paste body and `\r` (ms, `0` disables)
   `scroll_send`     `"page"`/`"arrow"`/`"sgr"`/`"x10"`/`"opencode_line"` or
                     `{ up = "...", down = "..." }`
   `config_files`    Optional CLI config descriptors for `ab.config_files()`
@@ -140,7 +147,8 @@ Key global `setup()` options:
   `notify_on_exit`           `"hidden"` (default) / `"always"` / `false`
   `normal_scroll`            Forward mouse wheel in Normal Mode (`true`)
   `normal_scroll_keys`       Forward boundary `j`/`k` in Normal Mode (`true`)
-  `ready_delay_ms`/`ready_timeout_ms`
-                             First-screen wait bounds (`150` / `4000`)
+  `ready_delay_ms` / `ready_quiet_ms` / `ready_timeout_ms`
+                             First-screen wait bounds (`150` / `350` / `5000`)
+  `submit_delay_ms`          Pause between paste body and `\r` on submit (`150`)
 
 vim:tw=78:ts=8:ft=help:norl:

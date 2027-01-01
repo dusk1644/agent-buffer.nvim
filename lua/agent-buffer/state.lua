@@ -3,8 +3,6 @@ local M = {}
 -- bufnr -> { job_id, token, profile, status, exit_code, cwd, started_at }
 M.buffers = {}
 
-local last_focused
-local last_focused_by_profile = {}
 local focus_seq = 0
 local focus_order = {}
 
@@ -13,11 +11,6 @@ local focus_order = {}
 function M.focus(bufnr)
   focus_seq = focus_seq + 1
   focus_order[bufnr] = focus_seq
-  last_focused = bufnr
-  local meta = M.buffers[bufnr]
-  if meta and meta.profile then
-    last_focused_by_profile[meta.profile] = bufnr
-  end
 end
 
 ---Monotonic focus sequence number for an Agent buffer (0 if never focused).
@@ -27,14 +20,20 @@ function M.focused_at(bufnr)
   return focus_order[bufnr] or 0
 end
 
----最近聚焦过的 Agent Buffer（可能已失效或已退出，调用方自行校验）。
+---最近聚焦过的存活 Agent Buffer（从 focus_order 实时计算，首个退出后自动回落到次近焦点）。
 ---@param profile? string 给了就只在该 profile 内找
 ---@return integer|nil
 function M.last_focused(profile)
-  if profile == nil then
-    return last_focused
+  local best_buf, best_seq = nil, 0
+  for bufnr, seq in pairs(focus_order) do
+    local meta = M.buffers[bufnr]
+    if meta and M.is_running(bufnr) and (profile == nil or meta.profile == profile) then
+      if seq > best_seq then
+        best_buf, best_seq = bufnr, seq
+      end
+    end
   end
-  return last_focused_by_profile[profile]
+  return best_buf
 end
 
 function M.set(bufnr, data)
@@ -74,14 +73,6 @@ end
 ---@param bufnr integer
 function M.forget(bufnr)
   focus_order[bufnr] = nil
-  if last_focused == bufnr then
-    last_focused = nil
-  end
-  for profile, focused in pairs(last_focused_by_profile) do
-    if focused == bufnr then
-      last_focused_by_profile[profile] = nil
-    end
-  end
 end
 
 ---Buffer 已失效时，删除残留状态表项。

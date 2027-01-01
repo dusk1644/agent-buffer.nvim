@@ -130,10 +130,27 @@ function M.check()
         health.warn(("[%s] invalid %s: expected a string or a non-empty list of strings"):format(name, field))
       end
     end
-    if p.ready_pattern ~= nil and not is_pattern(p.ready_pattern) then
-      health.warn(("[%s] ready_pattern is not a valid Lua pattern, ignored: %s"):format(
+    if p.ready_pattern ~= nil then
+      if not is_string_or_list(p.ready_pattern) then
+        health.warn(("[%s] invalid ready_pattern: expected a string or a non-empty list of strings"):format(
+          name
+        ))
+      else
+        local list = type(p.ready_pattern) == "table" and p.ready_pattern or { p.ready_pattern }
+        for _, pat in ipairs(list) do
+          if not is_pattern(pat) then
+            health.warn(("[%s] ready_pattern is not a valid Lua pattern, ignored: %s"):format(
+              name,
+              tostring(pat)
+            ))
+          end
+        end
+      end
+    end
+    if p.submit_delay_ms ~= nil and (type(p.submit_delay_ms) ~= "number" or p.submit_delay_ms < 0) then
+      health.warn(("[%s] invalid submit_delay_ms = %s: expected a non-negative number"):format(
         name,
-        tostring(p.ready_pattern)
+        tostring(p.submit_delay_ms)
       ))
     end
     if p.dialog_pattern ~= nil then
@@ -258,6 +275,12 @@ function M.check()
         tostring(timeout)
       )
     )
+  end
+  if opts.ready_quiet_ms ~= nil and (type(opts.ready_quiet_ms) ~= "number" or opts.ready_quiet_ms < 0) then
+    health.warn(("invalid ready_quiet_ms = %s: expected a non-negative number"):format(tostring(opts.ready_quiet_ms)))
+  end
+  if opts.submit_delay_ms ~= nil and (type(opts.submit_delay_ms) ~= "number" or opts.submit_delay_ms < 0) then
+    health.warn(("invalid submit_delay_ms = %s: expected a non-negative number"):format(tostring(opts.submit_delay_ms)))
   end
 end
 

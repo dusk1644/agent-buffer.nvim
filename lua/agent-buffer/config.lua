@@ -13,6 +13,7 @@ M.PROFILE_FIELDS = {
   dialog_hint = true,
   dialog_pattern = true,
   ready_pattern = true,
+  submit_delay_ms = true,
   scroll_send = true,
   config_files = true,
 }
@@ -33,6 +34,8 @@ local function builtin_profiles()
     claude = {
       cmd = { "claude" },
       dialog_hint = { "Esc to close", "Esc to clear" },
+      -- Wait for Claude Code's interactive prompt (avoiding early banner/auth pause).
+      ready_pattern = { "❯", "\n%s*>%s" },
     },
     -- OpenCode single-line scroll keys (Ctrl+Alt+Y / Ctrl+Alt+E), expressed as data-driven sequences.
     opencode = {
@@ -116,10 +119,16 @@ M.defaults = {
   --   "page" = PageUp/PageDown（CSI 5~ / CSI 6~）。
   --   "arrow"= 上/下方向键（CSI A / CSI B）。
   normal_scroll_send = "page",
-  -- open_current_file：等 Agent 打出首屏后再发文件路径。先等 ready_delay_ms（让 TUI 进入
-  -- raw mode 并接受输入），最多等 ready_timeout_ms；profile.ready_pattern 可精确指定首屏特征。
+  -- Initial prompt delivery (open_current_file / spawn): wait for output to appear and
+  -- stabilize for ready_quiet_ms (plus optional profile.ready_pattern) up to ready_timeout_ms.
   ready_delay_ms = 150,
-  ready_timeout_ms = 4000,
+  ready_quiet_ms = 350,
+  ready_timeout_ms = 5000,
+  -- Universal submit pacing: when submitting non-empty text, send the body (or bracketed paste)
+  -- first and send CR in a separate write after submit_delay_ms so TUI burst-paste detectors
+  -- (Ink/Claude/agy, Ratatui/Codex, BubbleTea/OpenCode, etc.) submit instead of inserting a newline.
+  -- Set 0 globally or per-profile (`profile.submit_delay_ms = 0`) to send CR in the same chunk.
+  submit_delay_ms = 150,
 }
 
 M.options = vim.deepcopy(M.defaults)
@@ -139,6 +148,12 @@ end
 local cached_path_env = nil
 local cached_path_index = nil
 
+---Clear the cached PATH executable index so newly installed CLI tools are picked up without restart.
+function M.refresh_path()
+  cached_path_env = nil
+  cached_path_index = nil
+end
+
 local function build_path_index(is_win)
   local env_path = vim.env.PATH or ""
   if cached_path_index and cached_path_env == env_path then
@@ -152,9 +167,11 @@ local function build_path_index(is_win)
     return cached_path_index
   end
   local sep = is_win and ";" or ":"
+  local dir_idx = 0
   for dir in env_path:gmatch("[^" .. sep .. "]+") do
     local clean = dir:gsub('^"(.*)"$', "%1")
     if clean ~= "" then
+      dir_idx = dir_idx + 1
       local handle = uv.fs_scandir(clean)
       if handle then
         while true do
@@ -168,12 +185,12 @@ local function build_path_index(is_win)
             if not cached_path_index[key] then
               if is_win then
                 if not is_vscode_copilot_shim(key, full) then
-                  cached_path_index[key] = full
+                  cached_path_index[key] = { path = full, dir_idx = dir_idx }
                 end
               else
                 local st = uv.fs_stat(full)
                 if st and st.type == "file" and st.mode and bit.band(st.mode, 0x49) ~= 0 then
-                  cached_path_index[key] = full
+                  cached_path_index[key] = { path = full, dir_idx = dir_idx }
                 end
               end
             end
@@ -186,8 +203,8 @@ local function build_path_index(is_win)
 end
 
 ---Resolve an executable on PATH (cached per PATH value) or relative to `cwd` when `cmd` contains separators.
----On Windows, prioritizes directly spawnable extensions (.exe/.cmd/.bat/.com) and skips extensionless
----POSIX shims and VS Code's copilot-shim stub.
+---On Windows, honors PATH directory precedence first and prefers directly spawnable extensions
+---(.exe/.cmd/.bat/.com) within the same directory, skipping extensionless POSIX shims and VS Code's copilot-shim.
 ---@param cmd string
 ---@param cwd? string jobstart working directory (profile.cwd)
 ---@return string|nil
@@ -219,14 +236,17 @@ function M.resolve_cmd(cmd, cwd)
   local idx = build_path_index(is_win)
   local key = is_win and low or cmd
   if is_win and not has_win_ext then
+    local best = nil
     for _, ext in ipairs(win_exts) do
-      if idx[key .. ext] then
-        return idx[key .. ext]
+      local entry = idx[key .. ext]
+      if entry and (not best or entry.dir_idx < best.dir_idx) then
+        best = entry
       end
     end
-    return nil
+    return best and best.path or nil
   end
-  return idx[key]
+  local entry = idx[key]
+  return entry and entry.path or nil
 end
 
 ---Return sorted list of runnable profile names and the current default_profile.
@@ -247,6 +267,31 @@ function M.runnable_profiles(profiles_map)
     table.sort(runnable)
   end
   return runnable, default_prof
+end
+
+---Resolve a fallback default_profile (preferring runnable `claude`, then first runnable, then first configured).
+---@param profiles_map? table
+---@return string|nil
+function M.resolve_default(profiles_map)
+  local map = profiles_map or (M.options and M.options.profiles)
+  if type(map) ~= "table" then
+    return nil
+  end
+  local runnable = M.runnable_profiles(map)
+  for _, name in ipairs(runnable) do
+    if name == "claude" then
+      return "claude"
+    end
+  end
+  if #runnable > 0 then
+    return runnable[1]
+  end
+  if map.claude then
+    return "claude"
+  end
+  local names = vim.tbl_keys(map)
+  table.sort(names)
+  return names[1]
 end
 
 function M.setup(opts)
@@ -270,26 +315,6 @@ function M.setup(opts)
   M.options.profiles = profiles
   M.setup_done = true
 
-  -- default_profile 解析：nil 或指向不存在的 profile 时优先选本机可运行的 profile
-  -- （claude 可运行优先，否则按字典序取首个可运行项；均不可运行时退回 claude 或首个已配置项）。
-  local function resolve_default()
-    local runnable = M.runnable_profiles(profiles)
-    for _, name in ipairs(runnable) do
-      if name == "claude" then
-        return "claude"
-      end
-    end
-    if #runnable > 0 then
-      return runnable[1]
-    end
-    if profiles.claude then
-      return "claude"
-    end
-    local names = vim.tbl_keys(profiles)
-    table.sort(names)
-    return names[1]
-  end
-
   local dp = M.options.default_profile
   if not dp or not profiles[dp] then
     if dp then
@@ -298,7 +323,7 @@ function M.setup(opts)
         vim.log.levels.WARN
       )
     end
-    M.options.default_profile = resolve_default()
+    M.options.default_profile = M.resolve_default(profiles)
   end
 end
 

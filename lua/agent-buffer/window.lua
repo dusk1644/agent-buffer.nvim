@@ -6,37 +6,77 @@ local M = {}
 
 local window_options_wired = false
 local SAVED_SISO = "agent_buffer_saved_sidescrolloff"
+local SAVED_TERM_WO = "agent_buffer_saved_term_wo"
 
 local function saved_sidescrolloff(win)
   local ok, value = pcall(vim.api.nvim_win_get_var, win, SAVED_SISO)
   return ok and value or nil
 end
 
----Record a window's original sidescrolloff before showing an Agent Buffer in it.
+local function saved_term_wo(win)
+  local ok, value = pcall(vim.api.nvim_win_get_var, win, SAVED_TERM_WO)
+  return (ok and type(value) == "table") and value or nil
+end
+
+local function capture_term_wo(win)
+  return {
+    number = vim.wo[win].number,
+    relativenumber = vim.wo[win].relativenumber,
+    signcolumn = vim.wo[win].signcolumn,
+    cursorline = vim.wo[win].cursorline,
+    wrap = vim.wo[win].wrap,
+  }
+end
+
+---Record a window's original sidescrolloff and editor gutter options before showing an Agent Buffer in it.
 ---@param win integer
 function M.remember_sidescrolloff(win)
   if saved_sidescrolloff(win) == nil then
     vim.api.nvim_win_set_var(win, SAVED_SISO, vim.wo[win].sidescrolloff)
   end
+  if saved_term_wo(win) == nil then
+    vim.api.nvim_win_set_var(win, SAVED_TERM_WO, capture_term_wo(win))
+  end
 end
 
----Keep Agent windows at sidescrolloff=0 while restoring original values for normal buffers.
+---Keep Agent windows clean (sidescrolloff=0, no line numbers/signcolumn/cursorline) while
+---restoring original window options when a normal buffer takes the window.
 ---@param win integer
 function M.sync_sidescrolloff(win)
   if not vim.api.nvim_win_is_valid(win) then
     return
   end
   local saved = saved_sidescrolloff(win)
+  local saved_wo = saved_term_wo(win)
   if state.get(vim.api.nvim_win_get_buf(win)) then
+    local from = vim.fn.win_getid(vim.fn.winnr("#"))
     if saved == nil then
-      local from = vim.fn.win_getid(vim.fn.winnr("#"))
       saved = (from ~= 0 and from ~= win and saved_sidescrolloff(from)) or vim.wo[win].sidescrolloff
       vim.api.nvim_win_set_var(win, SAVED_SISO, saved)
     end
+    if saved_wo == nil then
+      saved_wo = (from ~= 0 and from ~= win and saved_term_wo(from)) or capture_term_wo(win)
+      vim.api.nvim_win_set_var(win, SAVED_TERM_WO, saved_wo)
+    end
     vim.wo[win].sidescrolloff = 0
-  elseif saved ~= nil then
-    vim.wo[win].sidescrolloff = saved
-    vim.api.nvim_win_del_var(win, SAVED_SISO)
+    vim.wo[win].number = false
+    vim.wo[win].relativenumber = false
+    vim.wo[win].signcolumn = "no"
+    vim.wo[win].cursorline = false
+    vim.wo[win].wrap = false
+  else
+    if saved ~= nil then
+      vim.wo[win].sidescrolloff = saved
+      vim.api.nvim_win_del_var(win, SAVED_SISO)
+    end
+    if saved_wo ~= nil then
+      vim.wo[win].number = saved_wo.number
+      vim.wo[win].relativenumber = saved_wo.relativenumber
+      vim.wo[win].signcolumn = saved_wo.signcolumn
+      vim.wo[win].cursorline = saved_wo.cursorline
+      vim.wo[win].wrap = saved_wo.wrap
+      vim.api.nvim_win_del_var(win, SAVED_TERM_WO)
+    end
   end
 end
 

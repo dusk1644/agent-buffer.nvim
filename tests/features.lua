@@ -34,20 +34,33 @@ ab.setup({
   auto_insert = false,
 })
 
--- 1) send{submit}：回车补在 bracketed paste 之后
+-- 1) send{submit}：默认通过 submit_delay_ms 把正文/bracketed paste 与 CR 分两次写入，避免 TUI 粘贴检测吞掉回车；
+--    submit_delay_ms = 0 时保持单次写入（向后兼容）。
 local agent = ab.open("long")
 local orig_chansend = vim.fn.chansend
-local sent_data
+local chunks = {}
 vim.fn.chansend = function(_, data)
-  sent_data = data
+  chunks[#chunks + 1] = data
   return 1
 end
-ok(ab.send("hello", { bufnr = agent, submit = true }) == true and sent_data == "hello\r",
-  "send{submit=true} appends CR after single-line text")
-ok(ab.send("a\nb", { bufnr = agent, submit = true }) == true
-  and sent_data == "\27[200~a\nb\27[201~\r",
-  "send{submit=true} appends CR after the bracketed-paste terminator")
-ok(ab.send("plain", { bufnr = agent }) and sent_data == "plain",
+ok(ab.send("hello", { bufnr = agent, submit = true, submit_delay_ms = 0 }) == true and chunks[#chunks] == "hello\r",
+  "send{submit=true, submit_delay_ms=0} appends CR after single-line text")
+ok(ab.send("a\nb", { bufnr = agent, submit = true, submit_delay_ms = 0 }) == true
+  and chunks[#chunks] == "\27[200~a\nb\27[201~\r",
+  "send{submit=true, submit_delay_ms=0} appends CR after the bracketed-paste terminator")
+chunks = {}
+ok(ab.send("a\nb", { bufnr = agent, submit = true, submit_delay_ms = 30 }) == true
+  and chunks[1] == "\27[200~a\nb\27[201~" and #chunks == 1,
+  "send{submit=true} with submit_delay_ms sends bracketed paste first")
+ok(vim.wait(400, function() return #chunks >= 2 end, 10) and chunks[2] == "\r",
+  "send{submit=true} with submit_delay_ms sends CR in a separate write after delay")
+chunks = {}
+ok(ab.send("first", { bufnr = agent, submit = true, submit_delay_ms = 200 }) == true
+  and ab.send("second", { bufnr = agent, submit = false }) == true
+  and chunks[1] == "first" and chunks[2] == "\r" and chunks[3] == "second",
+  "back-to-back send() flushes pending CR before writing next payload to preserve FIFO order")
+chunks = {}
+ok(ab.send("plain", { bufnr = agent }) and chunks[1] == "plain",
   "send without submit stays paste-only")
 vim.fn.chansend = orig_chansend
 
@@ -178,6 +191,13 @@ ok(captured_at and (captured_at - started) >= 600,
 ab.send = orig_send2
 
 -- 10) 非法 ready_pattern：退化成「无 pattern」，不能每 60ms 抛一次错，也不能永远发不出去
+if ctx_agent and vim.api.nvim_buf_is_valid(ctx_agent) and vim.b[ctx_agent].agent_buffer then
+  pcall(vim.fn.jobstop, vim.b[ctx_agent].agent_buffer.job_id)
+  vim.wait(1000, function()
+    local meta = vim.b[ctx_agent].agent_buffer
+    return meta and meta.status == "exited"
+  end, 50)
+end
 ab.setup({
   profiles = { long = { cmd = long_cmd, ready_pattern = "[oops" } },
   default_profile = "long",
@@ -504,9 +524,10 @@ vim.fn.chansend = function(job, data)
 end
 local ok_empty_bang = ab.send_command("", { bang = true })
 local ok_opts_submit = ab.send_command("ping", { submit = true })
+vim.wait(400, function() return #sc_sent >= 3 end, 10)
 vim.fn.chansend = orig_chansend_f
 ok(ok_empty_bang == true and sc_sent[1] == "\r", ":AgentBufferSend! with empty text submits Enter")
-ok(ok_opts_submit == true and sc_sent[2] == "ping\r", "send_command honors { submit = true } Lua option")
+ok(ok_opts_submit == true and sc_sent[2] == "ping" and sc_sent[3] == "\r", "send_command honors { submit = true } Lua option")
 if sc_buf and vim.api.nvim_buf_is_valid(sc_buf) then
   vim.api.nvim_set_current_buf(sc_buf)
   ab.kill()

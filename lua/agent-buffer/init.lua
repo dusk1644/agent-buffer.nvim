@@ -53,19 +53,25 @@ function M.open(profile_name, opts)
     end
     window.sync_sidescrolloff(win)
     window.delete_placeholder(placeholder)
-    if config.options.auto_insert then
+    if config.options.auto_insert and opts.defer_insert ~= true then
       vim.cmd.startinsert()
     end
     if type(opts.prompt) == "string" and opts.prompt ~= "" then
       local prompt = message.sanitize(opts.prompt)
       if prompt:find("%S") then
-        io_mod.send(prompt, { bufnr = existing, submit = opts.submit == true })
+        if io_mod.is_waiting_ready(existing) then
+          io_mod.send_when_ready(M, existing, prompt, opts.submit == true)
+        else
+          M.send(prompt, { bufnr = existing, submit = opts.submit == true })
+        end
       end
     end
     return existing
   end
 
-  local bufnr = lifecycle.create_buffer(M, profile_name, opts.smods, opts.cwd)
+  local bufnr = lifecycle.create_buffer(M, profile_name, opts.smods, opts.cwd, {
+    defer_insert = opts.defer_insert == true,
+  })
   if bufnr and type(opts.prompt) == "string" and opts.prompt ~= "" then
     local prompt = message.sanitize(opts.prompt)
     if prompt:find("%S") then
@@ -92,6 +98,10 @@ end
 
 function M.send_line(opts)
   return io_mod.send_line(M, opts)
+end
+
+function M.get_visual_selection()
+  return io_mod.get_visual_selection()
 end
 
 function M.send_visual(opts)
@@ -130,6 +140,10 @@ function M.status(bufnr)
   if type(info) ~= "table" then
     return nil
   end
+  local now = vim.uv and vim.uv.now() or (os.time() * 1000)
+  local busy = info.status == "running"
+    and type(info.last_output_at) == "number"
+    and (now - info.last_output_at) < 2000
   return {
     bufnr = bufnr,
     profile = info.profile,
@@ -137,6 +151,8 @@ function M.status(bufnr)
     fresh = info.fresh == true,
     status = info.status,
     running = info.status == "running",
+    busy = busy,
+    last_output_at = info.last_output_at,
     exit_code = info.exit_code,
     cwd = info.cwd,
     started_at = info.started_at,
@@ -209,14 +225,12 @@ end
 function M.open_current_file(opts)
   opts = opts or {}
   local file = vim.api.nvim_buf_get_name(0)
-  local bufnr = M.open(opts.profile, { smods = { vertical = true } })
-  if not bufnr then
-    return nil
-  end
-  if file and file ~= "" then
-    io_mod.send_when_ready(M, bufnr, file, opts.submit)
-  end
-  return bufnr
+  return M.open(opts.profile, {
+    smods = opts.smods or { vertical = true },
+    cwd = opts.cwd,
+    prompt = (file and file ~= "") and file or nil,
+    submit = opts.submit == true,
+  })
 end
 
 function M.spawn(profile_name, opts)
@@ -324,6 +338,11 @@ function M.resolve_cmd(cmd, cwd)
   return config.resolve_cmd(cmd, cwd)
 end
 
+---Invalidate agent-buffer's cached PATH index so newly installed CLIs are detected immediately.
+function M.refresh_path()
+  config.refresh_path()
+end
+
 ---Register a CLI Agent profile if not already present (never overwrites an existing profile).
 ---@param name string
 ---@param spec { cmd: string[], cwd?: string, env?: table }
@@ -336,6 +355,24 @@ function M.ensure_profile(name, spec)
   config.options.profiles = config.options.profiles or {}
   if not config.options.profiles[name] then
     config.options.profiles[name] = vim.deepcopy(spec)
+  end
+  return true
+end
+
+---Remove a runtime CLI Agent profile by name.
+---@param name string
+---@return boolean
+function M.remove_profile(name)
+  if type(name) ~= "string" or name == "" then
+    return false
+  end
+  local map = config.options and config.options.profiles
+  if type(map) ~= "table" or map[name] == nil then
+    return false
+  end
+  map[name] = nil
+  if config.options.default_profile == name then
+    config.options.default_profile = config.resolve_default(map)
   end
   return true
 end

@@ -90,9 +90,10 @@ function M.is_valid_pattern(pattern)
 end
 
 ---Pure readiness check for `open_current_file` / `spawn` initial prompt delivery.
----When `pattern` is set, waits specifically for `pattern` (never bypassed by unrelated output).
+---Accepts a Lua pattern string or a list of patterns; when set, waits specifically for a match
+---(never bypassed by unrelated output).
 ---@param tail string
----@param pattern? string
+---@param pattern? string|string[]
 ---@return boolean
 function M.is_ready(tail, pattern)
   if type(tail) ~= "string" then
@@ -103,6 +104,20 @@ function M.is_ready(tail, pattern)
       return tail:find("%S") ~= nil
     end
     return tail:find(pattern) ~= nil
+  end
+  if type(pattern) == "table" and #pattern > 0 then
+    local matched_valid = false
+    for _, pat in ipairs(pattern) do
+      if M.is_valid_pattern(pat) then
+        matched_valid = true
+        if tail:find(pat) ~= nil then
+          return true
+        end
+      end
+    end
+    if matched_valid then
+      return false
+    end
   end
   return tail:find("%S") ~= nil
 end

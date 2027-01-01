@@ -104,7 +104,7 @@ Agent 之间还能通过 Neovim 互发消息、群发、读输出、发按键、
       close_on_exit = true,       -- Agent 正常退出（如 pi 的 /q）后关闭 Buffer 与窗口；"always" 崩溃也关
       notify_on_exit = "hidden",  -- 没有窗口显示该 Agent 时，结束才通知（默认）
       normal_scroll = true,       -- Normal 模式下把滚轮转发给 Agent（滚动其历史）
-      ready_timeout_ms = 4000,    -- open_current_file：等首屏最多等这么久，超时仍发送
+      ready_timeout_ms = 5000,    -- open_current_file：等首屏最多等这么久，超时仍发送
     })
   end,
 }
@@ -136,7 +136,8 @@ require("agent-buffer").setup({
 |---|---|---|
 | `close_on_exit` | `false` | `true`/`"success"` 只在正常退出时关；`"always"` 崩溃 / Ctrl-C 也关。`:AgentBufferRestart` / `:AgentBufferKill` 不触发——你主动停的，输出要留着 |
 | `notify_on_exit` | `"hidden"` | `"hidden"` 只在没有窗口显示该 Agent 时通知（后台跑完不会没声没息）；`"always"` 你正看着也通知；`false` 从不。通知带 profile、退出码和运行时长。Restart/Kill 与退出 Neovim 保持静默 |
-| `ready_delay_ms` / `ready_timeout_ms` | `150` / `4000` | `open_current_file` 等 Agent 首屏再发路径；profile 的 `ready_pattern` 可指定精确特征 |
+| `ready_delay_ms` / `ready_quiet_ms` / `ready_timeout_ms` | `150` / `350` / `5000` | `open_current_file` / `spawn` 等 Agent 首屏出现并稳定后再发送初始文本；profile 的 `ready_pattern`（字符串或 Lua pattern 列表）可指定精确特征 |
+| `submit_delay_ms` | `150` | `submit = true` 时正文 / bracketed paste 与 `\r` 之间的间隔，避免 TUI 粘贴检测吞掉回车（设为 `0` 可恢复单次写入） |
 | `normal_scroll_keys` | `true` | `j`/`k` 先原生移动，到 Buffer 边界后把剩余次数转发给 Agent |
 
 不配 `ready_pattern` 时，出现任意非空白输出就算「就绪」。若 Agent 先打 banner 再进 raw mode，粘贴仍可能丢；
@@ -326,7 +327,7 @@ ln -s ~/.agents/skills/buffer ~/.claude/skills/buffer
 
 ```lua
 local ab = require("agent-buffer")
-ab.open("pi")                      -- 打开/跳转（复用存活 Buffer），可传 { smods = { vertical = true } }
+ab.open("pi")                      -- 打开/跳转（复用存活 Buffer），可传 { smods = { vertical = true }, defer_insert = false }
 ab.new("pi")                       -- 总是新建
 ab.restart()                       -- 重启当前 profile（新建 Buffer，保留旧）
 ab.restart({ kill_old = false })   -- 保留正在运行的进程，只再开一个
@@ -439,6 +440,8 @@ local info = require("agent-buffer").status(bufnr)
 --   fresh = false,                   -- 通过 spawn(..., { fresh = true }) 隔离启动时为 true
 --   status = "running", -- "running" | "exited"
 --   running = true,
+--   busy = false,                    -- 最近 2 秒内有终端输出时为 true
+--   last_output_at = 12948504,       -- 最近一次终端输出时间戳（vim.uv.now()）
 --   exit_code = nil,    -- 退出时设置
 --   cwd = "/path/to/project",
 --   started_at = 12948504, -- vim.uv.now() 毫秒整数，用于排序
@@ -447,7 +450,7 @@ local info = require("agent-buffer").status(bufnr)
 
 为兼容轻量状态栏插件，同时保留 `vim.b[bufnr].agent_buffer` 只读镜像。
 
-并触发 `User AgentBufferOpen` / `User AgentBufferExit` / `User AgentBufferClosed`（`close_on_exit` 自动清理已退出 Buffer 时触发）自动命令事件（详情在 `event.data`），同时向每个 Agent 进程导出 `AGENT_BUFFER_PROFILE` 与 `AGENT_BUFFER_SESSION_ID`（`fresh = true` 时附加 `AGENT_BUFFER_FRESH=1`）。
+并触发 `User AgentBufferOpen` / `User AgentBufferActivity`（`data.busy = true|false`） / `User AgentBufferExit` / `User AgentBufferClosed`（`close_on_exit` 自动清理已退出 Buffer 时触发）自动命令事件（详情在 `event.data`），同时向每个 Agent 进程导出 `AGENT_BUFFER_PROFILE` 与 `AGENT_BUFFER_SESSION_ID`（`fresh = true` 时附加 `AGENT_BUFFER_FRESH=1`）。Agent 窗口会自动隔离 `sidescrolloff = 0`、关闭行号 / signcolumn / cursorline / wrap，切回普通文件 Buffer 时自动恢复原窗口选项。
 statusline、bufferline 等插件可基于这些自行集成。
 
 ## 文件变更检测

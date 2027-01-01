@@ -389,19 +389,44 @@ ok(
   "send_when_ready preserves FIFO order and submit flags"
 )
 
--- 10) spawn({ visible = true }) configures buffer options & isolates sidescrolloff cleanly
+-- 10) spawn({ visible = true }) configures buffer options, hides terminal line numbers/gutter,
+--     and status() exposes live busy / last_output_at activity tracking
 vim.cmd("only")
+vim.o.columns = 160
+vim.o.lines = 40
 local src_buf = vim.api.nvim_create_buf(true, false)
 vim.api.nvim_set_current_buf(src_buf)
 local src_win = vim.api.nvim_get_current_win()
 vim.wo[src_win].sidescrolloff = 7
+vim.wo[src_win].number = true
+vim.wo[src_win].relativenumber = true
 local sp_buf, sp_err = ab.spawn("qtest", { visible = true })
 ok(sp_buf ~= nil and sp_err == nil, "spawn({ visible = true }) succeeds")
 local sp_win = vim.api.nvim_get_current_win()
 ok(vim.api.nvim_win_get_buf(sp_win) == sp_buf, "visible spawn displays the spawned buffer")
 ok(vim.wo[sp_win].sidescrolloff == 0, "visible spawn sets sidescrolloff=0 on the agent window")
+ok(vim.wo[sp_win].number == false and vim.wo[sp_win].relativenumber == false and vim.wo[sp_win].signcolumn == "no" and vim.wo[sp_win].wrap == false,
+  "visible spawn keeps agent terminal free of editor line numbers, signcolumn, and wrap")
 local ok_saved_s, saved_s = pcall(vim.api.nvim_win_get_var, sp_win, "agent_buffer_saved_sidescrolloff")
 ok(ok_saved_s and saved_s == 7, "visible spawn remembers original sidescrolloff for restore")
+
+local st_live = ab.status(sp_buf)
+ok(st_live ~= nil and type(st_live.last_output_at) == "number" and st_live.busy == true,
+  "ab.status() reports busy=true right after spawn")
+state.get(sp_buf).last_output_at = 0
+local st_idle = ab.status(sp_buf)
+ok(st_idle ~= nil and st_idle.busy == false,
+  "ab.status() transitions to busy=false once output has been idle")
+
+-- screen.is_ready supports pattern lists (e.g. Claude Code banner vs prompt)
+local screen_mod = require("agent-buffer.screen")
+local claude_pats = { "❯", "\n%s*>%s" }
+ok(screen_mod.is_ready("▐▛███▜▌ Claude Code v2.1\nOpus 4.6", claude_pats) == false,
+  "claude ready_pattern list does not falsely match startup banner")
+ok(screen_mod.is_ready("Claude Code v2.1\n> ", claude_pats) == true,
+  "claude ready_pattern list matches ASCII prompt on Windows")
+ok(screen_mod.is_ready("Claude Code v2.1\n❯ ", claude_pats) == true,
+  "claude ready_pattern list matches Unicode prompt")
 
 -- 11) open() reuse path protects against buffer-switch failure (e.g. modified buffer with nohidden)
 --     and cleans up any placeholder split instead of throwing or leaking windows.
@@ -425,6 +450,18 @@ ok(reuse_res == nil, "open() returns nil when switching away from modified buffe
 ok(#vim.api.nvim_list_wins() == wins_before, "failed open() reuse does not leak extra windows")
 ok(table.concat(notices, "\n"):find("failed to switch to agent buffer", 1, true) ~= nil, "failed open() reuse reports error")
 pcall(vim.api.nvim_buf_delete, mod_buf, { force = true })
+
+-- 12) Public get_visual_selection() extracts active Visual selection and exits Visual mode cleanly
+vim.cmd("enew!")
+local vs_buf = vim.api.nvim_get_current_buf()
+vim.api.nvim_buf_set_lines(vs_buf, 0, -1, false, { "alpha", "beta gamma", "delta" })
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.cmd("normal! Vj")
+local sel = ab.get_visual_selection()
+ok(type(sel) == "table" and sel.l1 == 1 and sel.l2 == 2, "get_visual_selection() returns line bounds")
+ok(sel and sel.text == "alpha\nbeta gamma", "get_visual_selection() returns joined selection text")
+ok(vim.fn.mode(1):sub(1, 1) == "n", "get_visual_selection() exits Visual mode to Normal mode")
+pcall(vim.api.nvim_buf_delete, vs_buf, { force = true })
 
 if #failures == 0 then
   print(("regressions: ALL %d PASSED"):format(passed))
