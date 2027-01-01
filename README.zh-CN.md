@@ -255,10 +255,11 @@ Agent 里 `spawn` 另一个 Agent。
 ...
 EOF
 "$AGENT_BUFFER_CLI" read claude@5 --lines 80     # 看目标的最近输出（退出后也能读）
-"$AGENT_BUFFER_CLI" key claude@5 esc             # 发一个按键：esc / ctrl-c / ctrl-d / enter / tab / backspace / up / down
-"$AGENT_BUFFER_CLI" key claude@5 up-app          # 同一个方向键的 SS3 形式，给启用 application cursor keys 的 TUI
+"$AGENT_BUFFER_CLI" key claude@5 esc             # 发一个按键：esc / ctrl-c / ctrl-d / enter / tab / backspace / space / up / down / left / right
+"$AGENT_BUFFER_CLI" key claude@5 up-app          # 同一个方向键（up/down/left/right-app）的 SS3 形式
+"$AGENT_BUFFER_CLI" tell claude@5 --raw "1"      # 无 [from ...] 前缀原样输入（自动穿透弹窗保护，适合回选交互提示）
 "$AGENT_BUFFER_CLI" wait claude@5 --quiet-ms 1500        # 等它不再输出
-"$AGENT_BUFFER_CLI" wait claude@5 --match "Done" --timeout 600000
+"$AGENT_BUFFER_CLI" wait claude@5 --match "Done" --stop-on-dialog --idle-ms 15000 --timeout 600000
 "$AGENT_BUFFER_CLI" tell --all "构建已经恢复"     # 发给除自己之外所有运行中的 Agent
 "$AGENT_BUFFER_CLI" spawn codex --cwd ../other-repo "审一下改动"
 "$AGENT_BUFFER_CLI" spawn codex --visible "审一下 src/api.lua 的改动"
@@ -281,7 +282,7 @@ EOF
 `%AGENT_BUFFER_CLI%`；其余平台是 `bin/agent-buffer`）。它**不在 `PATH` 上**，要通过这个变量调用，因此也不依赖
 `PATH`。消息按普通终端输入投递：多行走 bracketed paste，末尾默认补回车，接收方会当作一次提问。来自其他
 Agent 的消息带 `[from claude@3]` 前缀——这个名字本身就可以直接作为回复的 target。消息正文里的 ESC 等控制
-字符会被剥掉。选项：`--stdin`、`--force`、`--no-submit`、`--visible` / `--cwd`（spawn）、`--help` / `-h`；
+字符会被剥掉。选项：`--stdin`、`--force`、`--raw`、`--no-submit`、`--stop-on-dialog` / `--idle-ms`（wait）、`--visible` / `--cwd`（spawn）、`--help` / `-h`；
 `--` 用来结束选项解析，消息里出现独立的选项词（`--help`、`--force` 等）时把它写在 target 之后。
 
 以下情况拒绝投递：目标没在运行、目标就是发送方自己、消息为空、目标正显示弹窗或菜单——按 profile 的

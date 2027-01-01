@@ -56,12 +56,14 @@ function M.get_env()
   return vim.deepcopy(extra_env)
 end
 
----Return a copy of `cmd` with known session-resume flags removed so `fresh = true` spawns
----guarantee an isolated context even when the profile defaults to resuming prior sessions.
+---Parse `cmd` into a copy with known session-resume flags stripped and the list of matched flags.
+---Single source of truth shared by `fresh = true` spawning and `ab.resume_flags(profile_name)`.
 ---@param cmd string[]
----@return string[]
-local function strip_resume_flags(cmd)
+---@return string[] cleaned, string[] matched
+local function parse_resume_flags(cmd)
   local out = { cmd[1] }
+  local matched = {}
+  local seen = {}
   local i = 2
   while i <= #cmd do
     local arg = tostring(cmd[i] or "")
@@ -80,6 +82,10 @@ local function strip_resume_flags(cmd)
       or low:match("^%-%-resume=")
       or low:match("^%-%-continue=")
     then
+      if not seen[arg] then
+        seen[arg] = true
+        matched[#matched + 1] = arg
+      end
       -- Skip resume flag (and its immediate non-flag session-id argument for `-r <id>` / `--resume <id>` / `resume <id>`).
       -- `--continue` is a boolean switch across supported CLIs and never consumes a trailing positional argument.
       if (low == "-r" or low == "--resume" or is_resume_subcmd) and next_arg ~= "" and not next_arg:match("^%-") then
@@ -92,7 +98,32 @@ local function strip_resume_flags(cmd)
       i = i + 1
     end
   end
-  return out
+  return out, matched
+end
+
+---Return a copy of `cmd` with known session-resume flags removed so `fresh = true` spawns
+---guarantee an isolated context even when the profile defaults to resuming prior sessions.
+---@param cmd string[]
+---@return string[]
+local function strip_resume_flags(cmd)
+  local cleaned = parse_resume_flags(cmd)
+  return cleaned
+end
+
+---Return session-resume flags configured on `profile_name` that `fresh = true` will strip.
+---@param profile_name string|nil
+---@return string[]
+function M.resume_flags(profile_name)
+  if type(profile_name) ~= "string" or profile_name == "" then
+    return {}
+  end
+  local map = config.options and config.options.profiles
+  local prof = type(map) == "table" and map[profile_name] or nil
+  if type(prof) ~= "table" or type(prof.cmd) ~= "table" then
+    return {}
+  end
+  local _, matched = parse_resume_flags(prof.cmd)
+  return matched
 end
 
 local function notify(msg, level)

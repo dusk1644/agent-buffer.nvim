@@ -547,10 +547,19 @@ end
 ab.setup({
   profiles = {
     res = { cmd = { "nvim", "resume", "sess-99", "-r", "short-id", "--continue", "--resume", "abc", "-c", "model=high", "--last" } },
+    pos_arg = { cmd = { "nvim", "--flag", "resume" } },
     plain = { cmd = { "nvim", "--version" } },
   },
   default_profile = "plain",
 })
+local rf = ab.resume_flags("res")
+ok(type(rf) == "table" and #rf == 5
+  and vim.tbl_contains(rf, "resume") and vim.tbl_contains(rf, "-r")
+  and vim.tbl_contains(rf, "--continue") and vim.tbl_contains(rf, "--resume")
+  and vim.tbl_contains(rf, "--last") and not vim.tbl_contains(rf, "-c"),
+  "ab.resume_flags matches fresh=true stripping semantics and ignores -c k=v")
+ok(#ab.resume_flags("pos_arg") == 0, "ab.resume_flags does not misclassify positional 'resume' after arg 2")
+ok(#ab.resume_flags("plain") == 0 and #ab.resume_flags("unknown_prof_xyz") == 0, "ab.resume_flags returns empty list for plain or unknown profiles")
 ok(ab.set_default_profile("res") == true, "set_default_profile updates existing profile")
 ok(ab.set_default_profile("no_such_profile") == false, "set_default_profile rejects unknown profile")
 ab.set_env({ KEEP_ME = "1", DROP_ME = "old" })

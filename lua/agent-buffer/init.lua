@@ -26,6 +26,7 @@ M.read = io_mod.read
 M.kill = lifecycle.kill
 M.set_env = lifecycle.set_env
 M.get_env = lifecycle.get_env
+M.resume_flags = lifecycle.resume_flags
 
 function M.open(profile_name, opts)
   opts = opts or {}
@@ -93,7 +94,7 @@ end
 
 function M.tell(target, text, opts)
   opts = opts or {}
-  return message.tell(target, text, { submit = opts.submit, force = opts.force })
+  return message.tell(target, text, { submit = opts.submit, force = opts.force, raw = opts.raw })
 end
 
 function M.send_line(opts)

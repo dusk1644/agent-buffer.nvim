@@ -15,6 +15,8 @@ M.PROFILE_FIELDS = {
   ready_pattern = true,
   submit_delay_ms = true,
   scroll_send = true,
+  skill_prefix = true,
+  skill_dir = true,
   config_files = true,
 }
 
@@ -28,35 +30,46 @@ local function builtin_profiles()
     -- pi: most dialogs show "escape/ctrl+c to cancel"; /resume uses a "> search" row surrounded by blank lines.
     pi = {
       cmd = { "pi" },
+      skill_prefix = "/skill:",
       dialog_hint = "escape/ctrl+c to cancel",
       dialog_pattern = "\n[ \t]*\n>[^\n]*\n[ \t]*\n",
     },
     claude = {
       cmd = { "claude" },
-      dialog_hint = { "Esc to close", "Esc to clear" },
+      skill_prefix = "/",
+      skill_dir = "~/.claude/skills",
+      dialog_hint = { "Esc to close", "Esc to clear", "Esc to cancel", "Do you want to proceed?" },
       -- Wait for Claude Code's interactive prompt (avoiding early banner/auth pause).
       ready_pattern = { "❯", "\n%s*>%s" },
     },
     -- OpenCode single-line scroll keys (Ctrl+Alt+Y / Ctrl+Alt+E), expressed as data-driven sequences.
     opencode = {
       cmd = { "opencode" },
+      skill_prefix = "/",
       input_marker = "┃",
+      dialog_hint = { "esc to cancel", "esc to close", "allow once" },
       scroll_send = { up = "\27\25", down = "\27\5" },
     },
     codex = {
       cmd = { "codex" },
-      dialog_hint = { "esc clear search/close", "esc back" },
+      skill_prefix = "$",
+      dialog_hint = { "esc clear search/close", "esc back", "esc to cancel", "press enter to confirm" },
     },
     copilot = {
       cmd = { "copilot" },
+      skill_prefix = "/",
       input_marker = "┃",
+      dialog_hint = { "esc to cancel", "do you want to" },
     },
     -- Antigravity CLI (agy): dialog footers either render "Keyboard: ... esc Clear Search/Exit"
     -- or explicit "esc to cancel" / "esc dismiss" hints.
     agy = {
       cmd = { "agy" },
+      skill_prefix = "/",
+      skill_dir = "~/.gemini/config/skills",
       dialog_hint = {
         "keyboard:",
+        "needs you",
         "clear search/exit",
         "clear search/back",
         "esc to cancel",

@@ -270,10 +270,11 @@ From inside an Agent's terminal:
 ...
 EOF
 "$AGENT_BUFFER_CLI" read claude@5 --lines 80     # the target's recent output (works after it exited)
-"$AGENT_BUFFER_CLI" key claude@5 esc             # one key: esc, ctrl-c, ctrl-d, enter, tab, backspace, up, down
-"$AGENT_BUFFER_CLI" key claude@5 up-app          # same arrow, SS3 form for TUIs using application cursor keys
+"$AGENT_BUFFER_CLI" key claude@5 esc             # one key: esc, ctrl-c, ctrl-d, enter, tab, backspace, space, up, down, left, right
+"$AGENT_BUFFER_CLI" key claude@5 up-app          # same arrow (up/down/left/right-app), SS3 form for application cursor keys
+"$AGENT_BUFFER_CLI" tell claude@5 --raw "1"      # answer a prompt choice without [from ...] prefix (implies --force)
 "$AGENT_BUFFER_CLI" wait claude@5 --quiet-ms 1500        # until it stops printing
-"$AGENT_BUFFER_CLI" wait claude@5 --match "Done" --timeout 600000
+"$AGENT_BUFFER_CLI" wait claude@5 --match "Done" --stop-on-dialog --idle-ms 15000 --timeout 600000
 "$AGENT_BUFFER_CLI" tell --all "the build is green again" # every running agent but yourself
 "$AGENT_BUFFER_CLI" spawn codex --cwd ../other-repo "review the diff"
 "$AGENT_BUFFER_CLI" spawn codex --visible "review the diff in src/api.lua"
@@ -301,9 +302,7 @@ cmd/PowerShell use `%AGENT_BUFFER_CLI%`). It is not added to `PATH`, so invoke i
 works even when nothing is on `PATH`. Messages arrive as ordinary terminal input: multi-line text goes in as
 one bracketed paste and Enter is pressed after it, so the receiving Agent treats the message as a prompt. A
 message sent by another Agent is prefixed with `[from claude@3]` — that name is itself a valid target for the
-reply. Control characters such as ESC are stripped from the message text. Options: `--stdin`, `--force`,
-`--no-submit`, `--visible` / `--cwd` (spawn), `--help` / `-h`; `--` ends option parsing, so put it after the
-target whenever the message contains a standalone option-like word (`--help`, `--force`, ...).
+reply. Control characters such as ESC are stripped from the message text. Options: `--stdin`, `--force`, `--raw`, `--no-submit`, `--stop-on-dialog` / `--idle-ms` (wait), `--visible` / `--cwd` (spawn), `--help` / `-h`; `--` ends option parsing, so put it after the target whenever the message contains a standalone option-like word (`--help`, `--force`, ...).
 
 Delivery is refused when the target is not running, when it is the sender itself, when the message is empty,
 and when the target is showing a dialog or menu — judged by the profile's `dialog_hint` / `dialog_pattern`
@@ -366,9 +365,9 @@ ab.send(text, { bufnr, submit })  -- send text (multi-line uses bracketed paste)
 ab.send_line({ submit, profile })   -- send the current line to the target Agent buffer
 ab.send_visual({ submit, profile }) -- send the Visual selection to the target Agent buffer
 ab.send_command("text", opts)     -- backing implementation of :AgentBufferSend
-ab.tell(target, text, { submit, force }) -- message another agent (profile, "bufnr:N" or "claude@3")
+ab.tell(target, text, { submit, force, raw }) -- message another agent (profile, "bufnr:N" or "claude@3")
 ab.read(bufnr, { lines })         -- the buffer's recent terminal output as text
-ab.send_keys(bufnr, "esc")        -- one logical key (esc, ctrl-c, ctrl-d, enter, tab, backspace, up, down, up-app, down-app)
+ab.send_keys(bufnr, "esc")        -- one logical key (esc, ctrl-c, ctrl-d, enter, tab, backspace, space, up, down, left, right, *-app)
 ab.spawn("codex", { prompt = "review the diff", cwd = "../repo", visible = false, win = nil, fresh = false, env = nil }) -- start a helper agent (`win` mounts into an existing window; `fresh = true` strips resume flags & sets AGENT_BUFFER_FRESH=1)
 ab.set_env({ MY_VAR = "value" }, { merge = false }) -- set global env vars for launched Agents (replaces all by default; pass `{ merge = true }` to merge, `vim.NIL` to delete a key)
 ab.get_env()                      -- deep copy of current global extra environment variables

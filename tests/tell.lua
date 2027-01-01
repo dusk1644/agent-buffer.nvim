@@ -537,6 +537,87 @@ ok(spawn_out.code == 0 and spawn_out.output:find("spawned envp@"), "cli spawn st
 local cwd_no_value = run_cli({ "spawn", "envp", "--cwd" })
 ok(cwd_no_value.code ~= 0 and cwd_no_value.output:find("needs a value"), "cli spawn --cwd without a value is rejected")
 
+-- 13) Interactive supervision primitives: extra keys, tell --raw, read in_dialog, wait --stop-on-dialog & --idle-ms
+for _, extra_key in ipairs({ "left", "right", "left-app", "right-app", "space" }) do
+  local kres = run_cli({ "key", "#" .. a, extra_key })
+  ok(kres.code == 0 and kres.output:find("sent " .. extra_key .. " to long@" .. a, 1, true) ~= nil,
+    "cli key supports " .. extra_key)
+end
+
+local orig_in_dialog_raw = screen.in_dialog
+screen.in_dialog = function()
+  return true
+end
+sent = {}
+ab.send = function(text, opts)
+  sent[#sent + 1] = { text = text, opts = opts }
+  return true
+end
+local raw_out = run_cli({ "tell", "#" .. a, "--raw", "1" })
+ab.send = original_send
+screen.in_dialog = orig_in_dialog_raw
+ok(raw_out.code == 0 and #sent == 1 and sent[1].text == "1",
+  "cli tell --raw bypasses dialog guard and omits [from ...] prefix")
+
+-- Controlled buffer verifying read.in_dialog and wait --stop-on-dialog / --idle-ms
+local dlg_buf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(dlg_buf, 0, -1, false, { "Allow Bash(npm test)?", "1. Yes", "Esc to close" })
+state.set(dlg_buf, { profile = "picky", status = "running", job_id = 1 })
+chan = vim.fn.sockconnect("pipe", addr, { rpc = true })
+local dlg_read = rpc({ method = "read", target = "#" .. dlg_buf })
+ok(dlg_read.ok and dlg_read.in_dialog == true, "rpc read reports in_dialog = true when profile dialog_hint matches")
+vim.fn.chanclose(chan)
+
+local dlg_wait = run_cli({
+  "wait",
+  "#" .. dlg_buf,
+  "--match",
+  "NEVER_DONE",
+  "--stop-on-dialog",
+  "--print",
+  "--timeout",
+  "3000",
+})
+ok(
+  dlg_wait.code == 0
+    and dlg_wait.output:find("^dialog\r?\n%-%-%-\r?\n") ~= nil
+    and dlg_wait.output:find("Allow Bash(npm test)?", 1, true) ~= nil,
+  "cli wait --stop-on-dialog --print returns 'dialog' along with the screen tail"
+)
+
+vim.api.nvim_buf_set_lines(dlg_buf, 0, -1, false, { "thinking quietly..." })
+local idle_wait = run_cli({
+  "wait",
+  "#" .. dlg_buf,
+  "--match",
+  "NEVER_DONE",
+  "--idle-ms",
+  "350",
+  "--timeout",
+  "3000",
+})
+ok(idle_wait.code == 0 and vim.trim(idle_wait.output) == "idle",
+  "cli wait --match --idle-ms returns early with 'idle'")
+
+-- Standalone --idle-ms (without --match/--regex) must not be preempted by the 1000ms default --quiet-ms
+local standalone_idle = run_cli({
+  "wait",
+  "#" .. dlg_buf,
+  "--stop-on-dialog",
+  "--idle-ms",
+  "1250",
+  "--timeout",
+  "4000",
+})
+ok(standalone_idle.code == 0 and vim.trim(standalone_idle.output) == "idle",
+  "cli wait --stop-on-dialog --idle-ms without --match returns 'idle' instead of default 1000ms 'quiet'")
+
+local bad_idle = run_cli({ "wait", "#" .. dlg_buf, "--idle-ms", "0" })
+ok(bad_idle.code ~= 0 and bad_idle.output:find("positive") ~= nil, "cli wait rejects non-positive --idle-ms")
+
+state.del(dlg_buf)
+vim.api.nvim_buf_delete(dlg_buf, { force = true })
+
 if #failures == 0 then
   print(("tell: ALL %d PASSED"):format(passed))
   vim.cmd("qa!")

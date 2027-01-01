@@ -133,8 +133,24 @@ local function resolve(target, allow_exited)
   return nil, ("%s '%s' (use 'list' to see targets)"):format(prefix, target)
 end
 
+local function is_busy(meta)
+  if type(meta) ~= "table" or meta.status ~= "running" or type(meta.last_output_at) ~= "number" then
+    return false
+  end
+  local now = vim.uv and vim.uv.now() or (os.time() * 1000)
+  return (now - meta.last_output_at) < 2000
+end
+
+local function buffer_in_dialog(bufnr, meta)
+  if type(meta) ~= "table" or meta.status ~= "running" then
+    return false
+  end
+  local profile = config.options.profiles[meta.profile] or {}
+  return screen.in_dialog(bufnr, profile)
+end
+
 ---仍存活的 Agent 列表，供发送方挑选收件人。
----@return { name: string, profile: string, bufnr: integer, status: string, cwd: string? }[]
+---@return { name: string, profile: string, bufnr: integer, status: string, busy: boolean, in_dialog: boolean, cwd: string? }[]
 function M.list()
   local out = {}
   for _, entry in ipairs(state.entries()) do
@@ -145,6 +161,8 @@ function M.list()
         profile = meta.profile,
         bufnr = bufnr,
         status = meta.status,
+        busy = is_busy(meta),
+        in_dialog = buffer_in_dialog(bufnr, meta),
         cwd = meta.cwd,
       }
     end
@@ -170,10 +188,12 @@ function M.sanitize(text)
 end
 
 ---Deliver a message to another Agent: multi-line uses bracketed paste, submits with Enter by default.
----Refuses delivery while the target is showing a dialog or menu unless `force` is set.
+---Refuses delivery while the target is showing a dialog or menu unless `force` or `raw` is set.
+---When `raw = true`, omits the `[from ...]` sender prefix and bypasses the dialog guard so callers
+---can answer interactive prompts (e.g. `1`, `y`, `n`) cleanly.
 ---@param target string profile 名、"profile@N"、"bufnr:N" 或 "#N"
 ---@param text string
----@param opts? { from_token?: string, submit?: boolean, force?: boolean }
+---@param opts? { from_token?: string, submit?: boolean, force?: boolean, raw?: boolean }
 ---@return boolean ok
 ---@return string|nil err
 ---@return string|nil to 目标名（成功时）
@@ -193,13 +213,14 @@ function M.tell(target, text, opts)
   end
   local meta = state.get(bufnr)
   local profile = config.options.profiles[meta.profile] or {}
-  if not opts.force and screen.in_dialog(bufnr, profile) then
+  local allow_dialog = opts.force == true or opts.raw == true
+  if not allow_dialog and screen.in_dialog(bufnr, profile) then
     return false,
       ("%s is showing a dialog (send with force = true, :AgentBufferTell!, or --force)"):format(
         M.label(bufnr)
       )
   end
-  if sender then
+  if sender and not opts.raw then
     -- 标明来源：接收方要知道这是兄弟 Agent 的消息，不是人打的字。
     body = ("[from %s] %s"):format(M.label(sender), body)
   end
@@ -216,7 +237,7 @@ end
 
 ---把同一条消息发给所有运行中的 Agent（排除发送方自己），逐目标返回结果。
 ---@param text string
----@param opts? { from_token?: string, submit?: boolean, force?: boolean }
+---@param opts? { from_token?: string, submit?: boolean, force?: boolean, raw?: boolean }
 ---@return { name: string, ok: boolean, err: string|nil }[]
 function M.broadcast(text, opts)
   opts = opts or {}
@@ -233,7 +254,7 @@ function M.broadcast(text, opts)
     local ok, err = M.tell(
       "#" .. bufnr,
       text,
-      { from_token = opts.from_token, submit = opts.submit, force = opts.force }
+      { from_token = opts.from_token, submit = opts.submit, force = opts.force, raw = opts.raw }
     )
     results[#results + 1] = { name = M.label(bufnr) or ("?@" .. bufnr), ok = ok, err = err }
   end
@@ -244,7 +265,7 @@ function M.broadcast(text, opts)
 end
 
 ---客户端入口：bin/agent-buffer 通过 nvim_exec_lua 调用，参数走 msgpack，不拼接任何引号。
----@param req { method: string, target?: string, text?: string, token?: string, submit?: boolean, force?: boolean,
+---@param req { method: string, target?: string, text?: string, token?: string, submit?: boolean, force?: boolean, raw?: boolean,
 ---             lines?: integer, key?: string, profile?: string, visible?: boolean, cwd?: string }
 ---@return table
 function M.handle(req)
@@ -254,6 +275,7 @@ function M.handle(req)
       from_token = req.token,
       submit = req.submit,
       force = req.force,
+      raw = req.raw,
     })
     return ok and { ok = true, to = to } or { ok = false, err = err }
   elseif req.method == "broadcast" then
@@ -263,6 +285,7 @@ function M.handle(req)
         from_token = req.token,
         submit = req.submit,
         force = req.force,
+        raw = req.raw,
       }),
     }
   elseif req.method == "read" then
@@ -280,6 +303,8 @@ function M.handle(req)
       text = text,
       bufnr = bufnr,
       status = meta.status,
+      busy = is_busy(meta),
+      in_dialog = buffer_in_dialog(bufnr, meta),
       exit_code = meta.exit_code,
     }
   elseif req.method == "key" then

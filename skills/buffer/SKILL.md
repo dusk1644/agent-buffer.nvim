@@ -55,6 +55,10 @@ Options:
 - `--stdin` - read the message from standard input.
 - `--no-submit` - type the text without pressing Enter (for drafts; the target will not process it until submitted).
 - `--force` - send even if the target looks like it is showing a dialog or menu.
+- `--raw` - `tell` only: send without the `[from <label>]` sender prefix (implies `--force`; useful for answering interactive prompt choices such as `1`, `y`, `n`).
+- `--stop-on-dialog` - `wait` only: return early with `dialog` when the target shows a recognized dialog/prompt.
+- `--idle-ms N` - `wait` only: return early with `idle` if output stays unchanged for `N` ms (works alongside `--match` / `--regex`).
+- `--print` - `wait` only: print `---` and the final screen tail right after the status line (avoids an extra `read` turn).
 - `--help`, `-h` - print usage.
 - `--` - stop option parsing. Put it after the target before a message that contains a standalone `--force`, `--help`, etc.
 - `--all` - `tell` only: send to every running Agent but yourself.
@@ -66,17 +70,18 @@ Delivery is refused for an unknown or exited target, sending to yourself, an emp
 
 ```sh
 "$AGENT_BUFFER_CLI" read claude@5 --lines 80   # last non-empty rows; still works after it exited
-"$AGENT_BUFFER_CLI" key claude@5 esc           # one key: esc, ctrl-c, ctrl-d, enter, tab, backspace, up, down
-"$AGENT_BUFFER_CLI" key claude@5 up-app        # SS3 arrow for TUIs that use application cursor keys
-"$AGENT_BUFFER_CLI" wait claude@5 --match "Done" --timeout 600000
+"$AGENT_BUFFER_CLI" key claude@5 esc           # one key: esc, ctrl-c, ctrl-d, enter, tab, backspace, space, up, down, left, right
+"$AGENT_BUFFER_CLI" key claude@5 up-app        # SS3 arrow (up/down/left/right-app) for TUIs using application cursor keys
+"$AGENT_BUFFER_CLI" tell claude@5 --raw "1"    # answer an interactive prompt choice cleanly without [from ...] prefix
+"$AGENT_BUFFER_CLI" wait claude@5 --match "Done" --stop-on-dialog --idle-ms 15000 --timeout 60000
 "$AGENT_BUFFER_CLI" tell --all "the build is green again"   # every running agent but yourself
 "$AGENT_BUFFER_CLI" spawn codex --cwd ../other-repo "review the diff"
 ```
 
 - `read` prints the last `--lines` rows (default 40, max 200) with the blank screen padding trimmed. After the target exits, keep reading the same label; that is how you pick up a helper's final answer.
-- `key` sends a single key press, not text: use it to close a menu, interrupt a runaway turn, or confirm a choice.
+- `key` sends a single key press, not text: use it to close a menu, interrupt a runaway turn, navigate choices, or confirm.
 - `tell --all` broadcasts the same message to every running Agent except you and prints one result per target; it exits non-zero if any delivery failed.
-- `wait` without `--match` / `--regex` only waits for **quiet**, not for completion: an Agent that thinks longer than `--quiet-ms` (default 1000) looks finished. Prefer `--match` when you need a real signal. It reports `matched`, `quiet`, or `exited (code N)` and exits 0 in all three cases; a timeout or bad arguments exit non-zero. `--match` is a literal substring; `--regex` is a Lua pattern (not PCRE). Both only see the last `--lines` rows (default 60), so a marker that scrolled far up will be missed.
+- `wait` without `--match` / `--regex` only waits for **quiet**, not for completion: an Agent that thinks longer than `--quiet-ms` (default 1000) looks finished. Prefer `--match` when you need a real signal, optionally paired with `--stop-on-dialog` and/or `--idle-ms N` to wake up early when an interactive prompt stalls the target. It reports `matched`, `dialog`, `idle`, `quiet`, or `exited (code N)` and exits 0 in all those cases; a timeout or bad arguments exit non-zero. `--match` is a literal substring; `--regex` is a Lua pattern (not PCRE). Both only see the last `--lines` rows (default 60), so a marker that scrolled far up will be missed.
 - `spawn` starts a helper Agent, hidden by default (`--visible` opens a split, `--cwd` picks its directory), sends it an initial message, and reports its exit back to you as a normal message. The helper stays hidden and unlisted, but its label works with `read`, `tell` and `key`; use `read` on it after the exit report to collect the result. It is not a way to run two prompts in parallel on the same conversation.
 
 ## Limits

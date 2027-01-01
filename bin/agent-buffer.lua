@@ -23,18 +23,22 @@ options:
   --stdin            read the message from stdin
   --all              tell: send to every running agent but yourself
   --force            send even if the target is showing a dialog
+  --raw              tell: send without [from ...] prefix (implies --force, for prompt choices)
   --no-submit        type the message without pressing Enter
   --visible          spawn: open a split instead of staying hidden
   --cwd DIR          spawn: working directory for the helper
   --lines N          read: how many lines (default 40); wait: how many to watch (default 60)
   --match TEXT       wait: stop when the output contains TEXT
   --regex PATTERN    wait: stop when the output matches the Lua pattern
+  --stop-on-dialog   wait: stop early and print 'dialog' when a dialog/prompt is detected
+  --idle-ms N        wait: stop early and print 'idle' when output stays unchanged for N ms (even with --match/--regex)
+  --print            wait: append '---' and the final screen tail after the status line (saves a separate read)
   --quiet-ms N       wait: stop after the output has been quiet this long (default 1000)
   --timeout MS       wait: give up after this long (default 120000)
   --help, -h         print this help
   --                 everything after this is message text
 
-keys: esc, ctrl-c, ctrl-d, enter, tab, backspace, up, down, up-app, down-app
+keys: esc, ctrl-c, ctrl-d, enter, tab, backspace, space, up, down, left, right, up-app, down-app, left-app, right-app
 ]]
 
 -- nvim -l 把脚本路径放在 arg[0]，ipairs 只遍历真正的参数
@@ -91,6 +95,7 @@ local VALUE_OPTS = {
   ["--lines"] = true,
   ["--match"] = true,
   ["--regex"] = true,
+  ["--idle-ms"] = true,
   ["--quiet-ms"] = true,
   ["--timeout"] = true,
   ["--cwd"] = true,
@@ -114,7 +119,16 @@ while i <= #args do
     end
     flags[a] = value
     i = i + 1
-  elseif a == "--stdin" or a == "--force" or a == "--no-submit" or a == "--visible" or a == "--all" then
+  elseif
+    a == "--stdin"
+    or a == "--force"
+    or a == "--raw"
+    or a == "--no-submit"
+    or a == "--visible"
+    or a == "--all"
+    or a == "--stop-on-dialog"
+    or a == "--print"
+  then
     flags[a] = true
   elseif a == "--help" or (a == "-h" and #rest == 0) then
     flags[a] = true
@@ -160,7 +174,8 @@ end
 if command == "list" then
   local res = call({ method = "list" })
   for _, a in ipairs(res.agents or {}) do
-    print(("%-24s %-8s %s"):format(a.name, a.status, a.cwd or ""))
+    local extra = a.in_dialog and " [dialog]" or (a.busy and " [busy]" or "")
+    print(("%-24s %-8s %s%s"):format(a.name, a.status, a.cwd or "", extra))
   end
 elseif command == "whoami" then
   local res = call({ method = "whoami", token = vim.env.AGENT_BUFFER_TOKEN })
@@ -175,6 +190,7 @@ elseif command == "tell" and flags["--all"] then
     token = vim.env.AGENT_BUFFER_TOKEN,
     submit = not flags["--no-submit"],
     force = flags["--force"] or nil,
+    raw = flags["--raw"] or nil,
   })
   if not res.ok then
     die(res.err)
@@ -208,6 +224,7 @@ elseif command == "tell" then
     token = vim.env.AGENT_BUFFER_TOKEN,
     submit = not flags["--no-submit"],
     force = flags["--force"] or nil,
+    raw = flags["--raw"] or nil,
   })
   if not res.ok then
     die(res.err)
@@ -243,7 +260,11 @@ elseif command == "wait" then
     die("wait needs a target\n" .. usage)
   end
   local timeout = number_flag("--timeout") or 120000
+  local has_quiet_flag = flags["--quiet-ms"] ~= nil
   local quiet_ms = number_flag("--quiet-ms") or 1000
+  local idle_ms = number_flag("--idle-ms")
+  local stop_on_dialog = flags["--stop-on-dialog"] == true
+  local print_tail = flags["--print"] == true
   local match = flags["--match"]
   local pattern = flags["--regex"]
   if match == "" then
@@ -251,6 +272,9 @@ elseif command == "wait" then
   end
   if pattern == "" then
     die("--regex needs a non-empty pattern")
+  end
+  if idle_ms ~= nil and idle_ms <= 0 then
+    die("--idle-ms must be positive")
   end
   if pattern then
     -- 非法 pattern 只应在参数阶段报一次，不能等到轮询里抛裸 Lua 错误
@@ -263,12 +287,17 @@ elseif command == "wait" then
   local deadline = vim.uv.now() + timeout
   local last_text, last_change = nil, vim.uv.now()
   local seen_running = false
+  local dialog_hits = 0
   local lines_opt = number_flag("--lines") or 60
   local chan = open_rpc()
-  local function finish(code, msg)
+  local function finish(code, msg, tail_text)
     pcall(vim.fn.chanclose, chan)
     if code == 0 then
       print(msg)
+      if print_tail and type(tail_text) == "string" and tail_text ~= "" then
+        print("---")
+        print(tail_text)
+      end
       os.exit(0)
     end
     die(msg)
@@ -278,7 +307,7 @@ elseif command == "wait" then
     if not res.ok then
       -- 若之前已观察到目标在运行，而现在 buffer 不见了（例如 close_on_exit 自动关闭），按已退出处理
       if seen_running then
-        finish(0, "exited (buffer closed)")
+        finish(0, "exited (buffer closed)", last_text)
       end
       finish(1, res.err)
     end
@@ -288,21 +317,35 @@ elseif command == "wait" then
     local text = res.text or ""
     -- 先看匹配：目标打印完标记就退出时，`--match` 仍应报 matched 而不是 exited
     if match and text:find(match, 1, true) then
-      finish(0, "matched")
+      finish(0, "matched", text)
     end
     if pattern and text:find(pattern) then
-      finish(0, "matched")
+      finish(0, "matched", text)
     end
     -- 目标先退出了：正常返回，让调用方读最后的输出，而不是报「找不到 Agent」
     if res.status and res.status ~= "running" then
-      finish(0, ("exited (code %s)"):format(tostring(res.exit_code)))
+      finish(0, ("exited (code %s)"):format(tostring(res.exit_code)), text)
     end
-    if not match and not pattern then
-      if text ~= last_text then
-        last_text, last_change = text, vim.uv.now()
-      elseif vim.uv.now() - last_change >= quiet_ms then
+    -- 弹窗提前唤醒：连续两次采样均命中弹窗（避免半帧闪烁），立即返回供调用方读屏处理
+    if stop_on_dialog then
+      if res.in_dialog then
+        dialog_hits = dialog_hits + 1
+        if dialog_hits >= 2 then
+          finish(0, "dialog", text)
+        end
+      else
+        dialog_hits = 0
+      end
+    end
+    if text ~= last_text then
+      last_text, last_change = text, vim.uv.now()
+    else
+      local unchanged_ms = vim.uv.now() - last_change
+      if not match and not pattern and (has_quiet_flag or not idle_ms) and unchanged_ms >= quiet_ms then
         -- 「安静」不是「完成」：Agent 思考超过 quiet_ms 时这里也会返回
-        finish(0, "quiet")
+        finish(0, "quiet", text)
+      elseif idle_ms and unchanged_ms >= idle_ms then
+        finish(0, "idle", text)
       end
     end
     if vim.uv.now() >= deadline then

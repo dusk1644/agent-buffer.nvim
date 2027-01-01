@@ -176,6 +176,18 @@ function M.check()
         )
       )
     end
+    if p.skill_prefix ~= nil and p.skill_prefix ~= false and (type(p.skill_prefix) ~= "string" or p.skill_prefix == "") then
+      health.warn(("[%s] invalid skill_prefix = %s: expected a non-empty string (e.g. '/', '$', '/skill:') or false"):format(
+        name,
+        vim.inspect(p.skill_prefix)
+      ))
+    end
+    if p.skill_dir ~= nil and (type(p.skill_dir) ~= "string" or p.skill_dir == "") then
+      health.warn(("[%s] invalid skill_dir = %s: expected a non-empty directory path"):format(
+        name,
+        vim.inspect(p.skill_dir)
+      ))
+    end
     if p.config_files ~= nil then
       if type(p.config_files) ~= "table" then
         health.warn(("[%s] invalid config_files: expected a list of { path = ..., label?, scope? }"):format(name))

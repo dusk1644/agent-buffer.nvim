@@ -95,6 +95,7 @@ Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
                                      (same `session_id` and `fresh` fields)
   ab.profiles()                      Sorted list of configured profile names
   ab.profile(name)                   Read-only copy of a profile descriptor
+  ab.resume_flags(name)              Session-resume flags stripped by `fresh`
   ab.ensure_profile(name, spec)      Register profile only if not configured
   ab.resolve_cmd(cmd, cwd)           Platform-aware executable lookup on PATH
   ab.runnable_profiles()             Sorted runnable profile names + default
@@ -112,11 +113,11 @@ environment. Autocmd events fired: `User AgentBufferOpen`,
 
   "$AGENT_BUFFER_CLI" list
   "$AGENT_BUFFER_CLI" whoami
-  "$AGENT_BUFFER_CLI" tell <target> [--stdin] [--force] [--no-submit] <msg>
+  "$AGENT_BUFFER_CLI" tell <target> [--stdin] [--force] [--raw] [--no-submit] <msg>
   "$AGENT_BUFFER_CLI" tell --all <msg>
   "$AGENT_BUFFER_CLI" read <target> [--lines N]
   "$AGENT_BUFFER_CLI" key <target> <key>
-  "$AGENT_BUFFER_CLI" wait <target> [--match S|--regex P|--quiet-ms N|--timeout MS]
+  "$AGENT_BUFFER_CLI" wait <target> [--match S|--regex P|--stop-on-dialog|--idle-ms N|--print|--quiet-ms N|--timeout MS]
   "$AGENT_BUFFER_CLI" spawn <profile> [--visible] [--cwd DIR] [msg]
 
 ==============================================================================
@@ -137,6 +138,10 @@ Profile fields:
   `submit_delay_ms` Per-profile pause between paste body and `\r` (ms, `0` disables)
   `scroll_send`     `"page"`/`"arrow"`/`"sgr"`/`"x10"`/`"opencode_line"` or
                     `{ up = "...", down = "..." }`
+  `skill_prefix`    Native skill invocation prefix (`"/"`, `"$"`, `"/skill:"`,
+                    or `false` to opt out of slash/skill syntax)
+  `skill_dir`       Primary skills directory read by this CLI (default
+                    `"~/.agents/skills"`; e.g. `"~/.claude/skills"`)
   `config_files`    Optional CLI config descriptors for `ab.config_files()`
 
 Key global `setup()` options:

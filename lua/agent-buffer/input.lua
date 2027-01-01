@@ -13,10 +13,15 @@ M.KEY_BYTES = {
   enter = "\r",
   tab = "\t",
   backspace = "\127",
+  space = " ",
   up = "\27[A",
   down = "\27[B",
+  right = "\27[C",
+  left = "\27[D",
   ["up-app"] = "\27OA",
   ["down-app"] = "\27OB",
+  ["right-app"] = "\27OC",
+  ["left-app"] = "\27OD",
 }
 
 local function notify(msg, level)
