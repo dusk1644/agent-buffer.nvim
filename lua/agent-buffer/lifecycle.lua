@@ -19,7 +19,7 @@ local idle_timers = {}
 -- Generic environment variables injected into spawned/opened agent processes (configured by callers via set_env).
 local extra_env = {}
 
-local BUSY_WINDOW_MS = 2000
+local BUSY_WINDOW_MS = state.BUSY_WINDOW_MS
 
 local function cancel_idle_timer(bufnr)
   local tid = idle_timers[bufnr]
@@ -101,13 +101,31 @@ local function parse_resume_flags(cmd)
   return out, matched
 end
 
----Return a copy of `cmd` with known session-resume flags removed so `fresh = true` spawns
----guarantee an isolated context even when the profile defaults to resuming prior sessions.
+---Append `extra_args` onto `cmd` without duplicating flags already configured in `cmd`.
+---Treats a `-flag` followed by a non-flag value as a single 2-token unit.
 ---@param cmd string[]
+---@param extra_args string[]
 ---@return string[]
-local function strip_resume_flags(cmd)
-  local cleaned = parse_resume_flags(cmd)
-  return cleaned
+local function append_unique_args(cmd, extra_args)
+  local existing = {}
+  for idx = 2, #cmd do
+    existing[tostring(cmd[idx] or "")] = true
+  end
+  local i = 1
+  while i <= #extra_args do
+    local tok = tostring(extra_args[i] or "")
+    local nxt = extra_args[i + 1]
+    local is_pair = tok:match("^%-") ~= nil and type(nxt) == "string" and nxt ~= "" and nxt:match("^%-") == nil
+    if tok ~= "" and not existing[tok] then
+      cmd[#cmd + 1] = tok
+      existing[tok] = true
+      if is_pair then
+        cmd[#cmd + 1] = nxt
+      end
+    end
+    i = i + (is_pair and 2 or 1)
+  end
+  return cmd
 end
 
 ---Return session-resume flags configured on `profile_name` that `fresh = true` will strip.
@@ -158,8 +176,7 @@ local function notify_exit(profile_name, code, started_at, intentional, displaye
   if displayed and policy ~= "always" then
     return
   end
-  local exiting = vim.v.exiting
-  if type(exiting) == "number" and exiting ~= 0 then
+  if type(vim.v.exiting) == "number" then
     return
   end
   local now = vim.uv and vim.uv.now() or nil
@@ -200,8 +217,7 @@ local function on_job_exit(bufnr, token, profile_name, code)
 
     local report_to = prev.report_to
     local reported = false
-    local exiting = vim.v.exiting
-    if report_to and report_to ~= bufnr and not (type(exiting) == "number" and exiting ~= 0) then
+    if report_to and report_to ~= bufnr and type(vim.v.exiting) ~= "number" then
       pcall(function()
         local label = message.label(bufnr) or profile_name
         local ok = message.tell(
@@ -224,7 +240,7 @@ local function on_job_exit(bufnr, token, profile_name, code)
           return
         end
         local cur_meta = state.get(bufnr)
-        if cur_meta and cur_meta.token ~= token then
+        if not cur_meta or cur_meta.token ~= token then
           return
         end
         local function normal_wins(tab)
@@ -239,7 +255,8 @@ local function on_job_exit(bufnr, token, profile_name, code)
         for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
           for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
             if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
-              if normal_wins(tab) > 1 or #vim.api.nvim_list_tabpages() > 1 then
+              local is_float = vim.api.nvim_win_get_config(win).relative ~= ""
+              if is_float or normal_wins(tab) > 1 or #vim.api.nvim_list_tabpages() > 1 then
                 pcall(vim.api.nvim_win_close, win, false)
               end
             end
@@ -295,7 +312,12 @@ function M.start_job_in_buffer(bufnr, profile_name, cwd_override, job_opts)
   local cmd = vim.deepcopy(profile.cmd)
   cmd[1] = exe
   if job_opts.fresh == true then
-    cmd = strip_resume_flags(cmd)
+    cmd = parse_resume_flags(cmd)
+  end
+  local auto_approved = false
+  if job_opts.auto_approve == true and type(profile.auto_approve_args) == "table" and #profile.auto_approve_args > 0 then
+    cmd = append_unique_args(cmd, profile.auto_approve_args)
+    auto_approved = true
   end
   local token = ("%d-%d"):format(bufnr, vim.uv and vim.uv.hrtime() or (os.time() * 1000))
   local session_id = ("%s-%s"):format(profile_name, token)
@@ -311,6 +333,9 @@ function M.start_job_in_buffer(bufnr, profile_name, cwd_override, job_opts)
   env.AGENT_BUFFER_SESSION_ID = session_id
   if job_opts.fresh == true then
     env.AGENT_BUFFER_FRESH = "1"
+  end
+  if auto_approved then
+    env.AGENT_BUFFER_AUTO_APPROVE = "1"
   end
   if job_opts.parent_label then
     env.AGENT_BUFFER_PARENT = job_opts.parent_label
@@ -338,6 +363,7 @@ function M.start_job_in_buffer(bufnr, profile_name, cwd_override, job_opts)
     token = token,
     session_id = session_id,
     fresh = job_opts.fresh == true,
+    auto_approve = auto_approved,
     status = "running",
     exit_code = nil,
     cwd = cwd,
@@ -379,11 +405,11 @@ function M.start_job_in_buffer(bufnr, profile_name, cwd_override, job_opts)
   pcall(vim.api.nvim_buf_attach, bufnr, false, {
     on_lines = function()
       local cur = state.get(bufnr)
-      if not cur or cur.token ~= token then
+      if not cur or cur.token ~= token or cur.status ~= "running" then
         return true
       end
       local ts = vim.uv and vim.uv.now() or (os.time() * 1000)
-      local was_busy = type(cur.last_output_at) == "number" and (ts - cur.last_output_at) < BUSY_WINDOW_MS
+      local was_busy = state.is_busy(cur, ts)
       cur.last_output_at = ts
       if was_busy and (idle_timers[bufnr] ~= nil or idle_scheduled) then
         return
@@ -459,14 +485,19 @@ function M.create_buffer(api, profile_name, smods, cwd, opts)
   local bufnr = vim.api.nvim_create_buf(true, false)
   window.wire_options()
   window.remember_sidescrolloff(agent_win)
+  window.mark_initializing(bufnr, true)
   local displayed, err = pcall(vim.api.nvim_set_current_buf, bufnr)
   local job_id
   if displayed then
+    -- Reserve the local WinBar BEFORE termopen so the PTY starts at its exact final row height (zero post-open resize)
+    window.sync_normal_hint(agent_win)
     M.configure_buffer(api, bufnr, profile_name)
     job_id, err = M.start_job_in_buffer(bufnr, profile_name, cwd, {
       fresh = opts.fresh == true,
+      auto_approve = opts.auto_approve == true,
     })
   end
+  window.mark_initializing(bufnr, false)
 
   if not job_id then
     if agent_win ~= previous_win and vim.api.nvim_win_is_valid(agent_win) then
@@ -477,6 +508,8 @@ function M.create_buffer(api, profile_name, smods, cwd, opts)
         pcall(vim.api.nvim_win_set_buf, previous_win, previous_buf)
       end
       pcall(vim.api.nvim_set_current_win, previous_win)
+      window.sync_sidescrolloff(previous_win)
+      window.sync_normal_hint(previous_win)
     end
     if vim.api.nvim_buf_is_valid(bufnr) then
       pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
@@ -487,6 +520,7 @@ function M.create_buffer(api, profile_name, smods, cwd, opts)
   end
 
   window.sync_sidescrolloff(agent_win)
+  window.sync_normal_hint(agent_win)
   window.delete_placeholder(placeholder)
   if config.options.auto_insert and opts.defer_insert ~= true then
     vim.cmd.startinsert()
@@ -517,7 +551,8 @@ function M.restart(api, opts)
   local killed = false
   if meta.status == "running" and meta.job_id and opts.kill_old ~= false then
     intentional_stops[bufnr] = true
-    if pcall(vim.fn.jobstop, meta.job_id) then
+    local ok_stop, stopped = pcall(vim.fn.jobstop, meta.job_id)
+    if ok_stop and stopped == 1 then
       killed = true
     else
       intentional_stops[bufnr] = nil
@@ -528,7 +563,14 @@ function M.restart(api, opts)
   if opts.fresh ~= nil then
     keep_fresh = opts.fresh == true
   end
-  local new_bufnr = M.create_buffer(api, meta.profile, opts.smods, cwd, { fresh = keep_fresh })
+  local keep_auto_approve = meta.auto_approve == true
+  if opts.auto_approve ~= nil then
+    keep_auto_approve = opts.auto_approve == true
+  end
+  local new_bufnr = M.create_buffer(api, meta.profile, opts.smods, cwd, {
+    fresh = keep_fresh,
+    auto_approve = keep_auto_approve,
+  })
   if new_bufnr then
     notify(("restarted profile '%s' in a new buffer%s (old buf %d kept)"):format(
       meta.profile,
@@ -553,10 +595,11 @@ function M.kill(opts)
     return false
   end
   intentional_stops[bufnr] = true
-  local ok, err = pcall(vim.fn.jobstop, meta.job_id)
-  if not ok then
+  local ok, stopped = pcall(vim.fn.jobstop, meta.job_id)
+  if not ok or stopped ~= 1 then
     intentional_stops[bufnr] = nil
-    notify("failed to stop the agent job: " .. tostring(err), vim.log.levels.ERROR)
+    local reason = not ok and tostring(stopped) or "process already exited"
+    notify("failed to stop the agent job: " .. reason, vim.log.levels.ERROR)
     return false
   end
   return true

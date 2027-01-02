@@ -16,17 +16,18 @@ usage: agent-buffer <command> [args]
   read <target> [--lines N]     print the target's recent terminal output
   key <target> <key>            send one logical key (esc, ctrl-c, enter, ...)
   wait <target> [options]       wait until the target goes quiet, prints a match, or exits
+  wait --all [options]          watch all running agents (except yourself, optionally filtered by --cwd)
   spawn <profile> [message...]  start another agent; it reports back on exit
 
 target: profile name (claude), buffer (bufnr:3 / #3), or the name from a sender prefix (claude@3)
 options:
   --stdin            read the message from stdin
-  --all              tell: send to every running agent but yourself
+  --all              tell/wait: target every running agent but yourself
   --force            send even if the target is showing a dialog
   --raw              tell: send without [from ...] prefix (implies --force, for prompt choices)
   --no-submit        type the message without pressing Enter
   --visible          spawn: open a split instead of staying hidden
-  --cwd DIR          spawn: working directory for the helper
+  --cwd DIR          spawn: working directory; wait --all: only watch agents whose cwd is inside DIR
   --lines N          read: how many lines (default 40); wait: how many to watch (default 60)
   --match TEXT       wait: stop when the output contains TEXT
   --regex PATTERN    wait: stop when the output matches the Lua pattern
@@ -255,106 +256,235 @@ elseif command == "key" then
   end
   print("sent " .. key .. " to " .. res.to)
 elseif command == "wait" then
-  local target = rest[2]
-  if not target then
-    die("wait needs a target\n" .. usage)
-  end
   local timeout = number_flag("--timeout") or 120000
   local has_quiet_flag = flags["--quiet-ms"] ~= nil
   local quiet_ms = number_flag("--quiet-ms") or 1000
   local idle_ms = number_flag("--idle-ms")
   local stop_on_dialog = flags["--stop-on-dialog"] == true
   local print_tail = flags["--print"] == true
-  local match = flags["--match"]
-  local pattern = flags["--regex"]
-  if match == "" then
-    die("--match needs a non-empty value")
-  end
-  if pattern == "" then
-    die("--regex needs a non-empty pattern")
-  end
+  local lines_opt = number_flag("--lines") or 60
   if idle_ms ~= nil and idle_ms <= 0 then
     die("--idle-ms must be positive")
   end
-  if pattern then
-    -- 非法 pattern 只应在参数阶段报一次，不能等到轮询里抛裸 Lua 错误
-    local ok, perr = pcall(string.find, "", pattern)
-    if not ok then
-      die(("invalid --regex pattern: %s"):format(perr))
-    end
-  end
-  local interval = 200
-  local deadline = vim.uv.now() + timeout
-  local last_text, last_change = nil, vim.uv.now()
-  local seen_running = false
-  local dialog_hits = 0
-  local lines_opt = number_flag("--lines") or 60
-  local chan = open_rpc()
-  local function finish(code, msg, tail_text)
-    pcall(vim.fn.chanclose, chan)
-    if code == 0 then
-      print(msg)
-      if print_tail and type(tail_text) == "string" and tail_text ~= "" then
-        print("---")
-        print(tail_text)
-      end
-      os.exit(0)
-    end
-    die(msg)
-  end
-  while true do
-    local res = call_on(chan, { method = "read", target = target, lines = lines_opt })
-    if not res.ok then
-      -- 若之前已观察到目标在运行，而现在 buffer 不见了（例如 close_on_exit 自动关闭），按已退出处理
-      if seen_running then
-        finish(0, "exited (buffer closed)", last_text)
-      end
-      finish(1, res.err)
-    end
-    if res.status == "running" then
-      seen_running = true
-    end
-    local text = res.text or ""
-    -- 先看匹配：目标打印完标记就退出时，`--match` 仍应报 matched 而不是 exited
-    if match and text:find(match, 1, true) then
-      finish(0, "matched", text)
-    end
-    if pattern and text:find(pattern) then
-      finish(0, "matched", text)
-    end
-    -- 目标先退出了：正常返回，让调用方读最后的输出，而不是报「找不到 Agent」
-    if res.status and res.status ~= "running" then
-      finish(0, ("exited (code %s)"):format(tostring(res.exit_code)), text)
-    end
-    -- 弹窗提前唤醒：连续两次采样均命中弹窗（避免半帧闪烁），立即返回供调用方读屏处理
-    if stop_on_dialog then
-      if res.in_dialog then
-        dialog_hits = dialog_hits + 1
-        if dialog_hits >= 2 then
-          finish(0, "dialog", text)
+
+  local function make_finisher(chan)
+    return function(code, msg, tail_text)
+      pcall(vim.fn.chanclose, chan)
+      if code == 0 then
+        print(msg)
+        if print_tail and type(tail_text) == "string" and tail_text ~= "" then
+          print("---")
+          print(tail_text)
         end
+        os.exit(0)
+      end
+      die(msg)
+    end
+  end
+
+  if flags["--all"] then
+    if flags["--match"] ~= nil or flags["--regex"] ~= nil then
+      die("wait --all does not support --match or --regex")
+    end
+
+    local is_win = vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1
+    local function norm_path(p)
+      local s = tostring(p or ""):gsub("\\", "/")
+      local is_unc = s:sub(1, 2) == "//"
+      s = s:gsub("/+", "/")
+      if is_unc then
+        s = "/" .. s
+      end
+      if s == "/" or s:match("^%a:/$") then
+        return is_win and s:lower() or s
+      end
+      s = s:gsub("/+$", "")
+      return is_win and s:lower() or s
+    end
+    local function is_subpath(child, root)
+      if not root then
+        return true
+      end
+      if type(child) ~= "string" or child == "" then
+        return false
+      end
+      local c, r = norm_path(child), norm_path(root)
+      if c == r then
+        return true
+      end
+      local prefix = r:sub(-1) == "/" and r or (r .. "/")
+      return c:sub(1, #prefix) == prefix
+    end
+
+    local cwd_filter = flags["--cwd"]
+    if cwd_filter ~= nil then
+      if cwd_filter == "" then
+        die("--cwd needs a non-empty directory path")
+      end
+      cwd_filter = vim.fn.fnamemodify(cwd_filter, ":p")
+      if vim.fn.isdirectory(cwd_filter) == 0 then
+        die("--cwd is not a directory: " .. cwd_filter)
+      end
+    end
+
+    local chan = open_rpc()
+    local finish = make_finisher(chan)
+    local self_label = nil
+    if vim.env.AGENT_BUFFER_TOKEN and vim.env.AGENT_BUFFER_TOKEN ~= "" then
+      local me_res = call_on(chan, { method = "whoami", token = vim.env.AGENT_BUFFER_TOKEN })
+      if me_res and me_res.ok and type(me_res.me) == "string" then
+        self_label = me_res.me
+      end
+    end
+
+    local interval = 200
+    local deadline = vim.uv.now() + timeout
+    local last_active = vim.uv.now()
+    local dialog_hits = {}
+
+    while true do
+      local res = call_on(chan, { method = "list" })
+      if not res or not res.ok then
+        finish(1, (res and res.err) or "failed to list agents")
+      end
+      local watched = {}
+      local active_names = {}
+      local any_busy = false
+      for _, a in ipairs(res.agents or {}) do
+        if a.name ~= self_label and is_subpath(a.cwd, cwd_filter) then
+          watched[#watched + 1] = a
+          active_names[a.name] = true
+          if a.busy then
+            any_busy = true
+          end
+        end
+      end
+      for k in pairs(dialog_hits) do
+        if not active_names[k] then
+          dialog_hits[k] = nil
+        end
+      end
+      if #watched == 0 then
+        finish(0, "exited")
+      end
+
+      if stop_on_dialog then
+        for _, a in ipairs(watched) do
+          if a.in_dialog then
+            dialog_hits[a.name] = (dialog_hits[a.name] or 0) + 1
+            if dialog_hits[a.name] >= 2 then
+              local tail = nil
+              if print_tail then
+                local rd = call_on(chan, { method = "read", target = a.name, lines = lines_opt })
+                tail = (rd and rd.ok) and rd.text or nil
+              end
+              finish(0, "dialog " .. a.name, tail)
+            end
+          else
+            dialog_hits[a.name] = 0
+          end
+        end
+      end
+
+      if any_busy then
+        last_active = vim.uv.now()
       else
-        dialog_hits = 0
+        local unchanged_ms = vim.uv.now() - last_active
+        if (has_quiet_flag or (not idle_ms and not stop_on_dialog)) and unchanged_ms >= quiet_ms then
+          finish(0, "quiet")
+        elseif idle_ms and unchanged_ms >= idle_ms then
+          finish(0, "idle")
+        end
+      end
+
+      if vim.uv.now() >= deadline then
+        finish(1, ("timed out after %dms"):format(timeout))
+      end
+      vim.wait(interval, function()
+        return false
+      end)
+    end
+  else
+    local target = rest[2]
+    if not target then
+      die("wait needs a target\n" .. usage)
+    end
+    local match = flags["--match"]
+    local pattern = flags["--regex"]
+    if match == "" then
+      die("--match needs a non-empty value")
+    end
+    if pattern == "" then
+      die("--regex needs a non-empty pattern")
+    end
+    if pattern then
+      -- 非法 pattern 只应在参数阶段报一次，不能等到轮询里抛裸 Lua 错误
+      local ok, perr = pcall(string.find, "", pattern)
+      if not ok then
+        die(("invalid --regex pattern: %s"):format(perr))
       end
     end
-    if text ~= last_text then
-      last_text, last_change = text, vim.uv.now()
-    else
-      local unchanged_ms = vim.uv.now() - last_change
-      if not match and not pattern and (has_quiet_flag or not idle_ms) and unchanged_ms >= quiet_ms then
-        -- 「安静」不是「完成」：Agent 思考超过 quiet_ms 时这里也会返回
-        finish(0, "quiet", text)
-      elseif idle_ms and unchanged_ms >= idle_ms then
-        finish(0, "idle", text)
+    local interval = 200
+    local deadline = vim.uv.now() + timeout
+    local last_text, last_change = nil, vim.uv.now()
+    local seen_running = false
+    local dialog_hits = 0
+    local chan = open_rpc()
+    local finish = make_finisher(chan)
+    while true do
+      local res = call_on(chan, { method = "read", target = target, lines = lines_opt })
+      if not res.ok then
+        -- 若之前已观察到目标在运行，而现在 buffer 不见了（例如 close_on_exit 自动关闭），按已退出处理
+        if seen_running then
+          finish(0, "exited (buffer closed)", last_text)
+        end
+        finish(1, res.err)
       end
+      if res.status == "running" then
+        seen_running = true
+      end
+      local text = res.text or ""
+      -- 先看匹配：目标打印完标记就退出时，`--match` 仍应报 matched 而不是 exited
+      if match and text:find(match, 1, true) then
+        finish(0, "matched", text)
+      end
+      if pattern and text:find(pattern) then
+        finish(0, "matched", text)
+      end
+      -- 目标先退出了：正常返回，让调用方读最后的输出，而不是报「找不到 Agent」
+      if res.status and res.status ~= "running" then
+        finish(0, ("exited (code %s)"):format(tostring(res.exit_code)), text)
+      end
+      -- 弹窗提前唤醒：连续两次采样均命中弹窗（避免半帧闪烁），立即返回供调用方读屏处理
+      if stop_on_dialog then
+        if res.in_dialog then
+          dialog_hits = dialog_hits + 1
+          if dialog_hits >= 2 then
+            finish(0, "dialog", text)
+          end
+        else
+          dialog_hits = 0
+        end
+      end
+      if text ~= last_text then
+        last_text, last_change = text, vim.uv.now()
+      else
+        local unchanged_ms = vim.uv.now() - last_change
+        if not match and not pattern and (has_quiet_flag or (not idle_ms and not stop_on_dialog)) and unchanged_ms >= quiet_ms then
+          -- 「安静」不是「完成」：Agent 思考超过 quiet_ms 时这里也会返回
+          finish(0, "quiet", text)
+        elseif idle_ms and unchanged_ms >= idle_ms then
+          finish(0, "idle", text)
+        end
+      end
+      if vim.uv.now() >= deadline then
+        finish(1, ("timed out after %dms"):format(timeout))
+      end
+      -- 轮询留在 CLI 里：Neovim 端不需要任何定时器
+      vim.wait(interval, function()
+        return false
+      end)
     end
-    if vim.uv.now() >= deadline then
-      finish(1, ("timed out after %dms"):format(timeout))
-    end
-    -- 轮询留在 CLI 里：Neovim 端不需要任何定时器
-    vim.wait(interval, function()
-      return false
-    end)
   end
 elseif command == "spawn" then
   local profile = rest[2]

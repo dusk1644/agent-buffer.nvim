@@ -62,20 +62,24 @@ Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
   local ab = require("agent-buffer")
 
   ab.setup(opts)                     Configure defaults and merge profiles
-  ab.open(profile, opts)             Reuse latest live buffer or create new
+  ab.open(profile, opts)             Reuse latest live listed buffer or create
+                                     new (skips unlisted background spawns)
   ab.new(profile, opts)              Always spawn a new Agent buffer
   ab.spawn(profile, opts)            Spawn helper Agent (`visible`, `win`,
-                                     `fresh` session isolation, `env`, `cwd`)
+                                     `fresh` session isolation, `auto_approve`,
+                                     `env`, `cwd`)
   ab.set_env(map, opts)              Set global env vars for launched Agents
                                      (replaces by default; `{ merge = true }`
                                      merges keys, `vim.NIL` deletes a key)
   ab.get_env()                       Deep copy of global extra env vars
   ab.set_default_profile(name)       Update active default profile name
   ab.restart(opts)                   Restart current Agent profile
-  ab.kill()                          Stop current Agent process
+  ab.kill(opts)                      Stop current (or `opts.bufnr`) Agent process
   ab.send(text, opts)                Send text (bracketed paste) to Agent
+                                     (`bufnr`, `submit`, `wait_ready`)
   ab.send_line(opts)                 Send current line to target Agent
   ab.get_visual_selection()          Read active/last Visual or Select region
+                                     (`{ lines, text, l1, l2 }` or `nil`)
   ab.send_visual(opts)               Send Visual selection to target Agent
   ab.send_command(args, cmd)         Backing handler for `:AgentBufferSend`
   ab.tell(target, text, opts)        Send message to another Agent buffer
@@ -89,15 +93,19 @@ Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
   ab.is_agent_buffer(bufnr)          Return true if buffer is an Agent buffer
   ab.mark_focused(bufnr)             Record Agent buffer as most recently focused
   ab.status(bufnr)                   Runtime snapshot (`bufnr`, `profile`,
-                                     `session_id`, `fresh`, `status`, `busy`,
-                                     `last_output_at`, ...)
+                                     `session_id`, `fresh`, `auto_approve`,
+                                     `status`, `busy`, `in_dialog`,
+                                     `last_output_at`, `focused_at`, ...)
   ab.list()                          List all tracked Agent buffer snapshots
-                                     (same `session_id` and `fresh` fields)
+                                     (includes `busy`, `in_dialog`,
+                                     `focused_at`, `fresh`, `auto_approve`)
   ab.profiles()                      Sorted list of configured profile names
   ab.profile(name)                   Read-only copy of a profile descriptor
   ab.resume_flags(name)              Session-resume flags stripped by `fresh`
   ab.ensure_profile(name, spec)      Register profile only if not configured
+  ab.remove_profile(name)            Remove a runtime profile by name
   ab.resolve_cmd(cmd, cwd)           Platform-aware executable lookup on PATH
+  ab.refresh_path()                  Invalidate cached PATH lookup index
   ab.runnable_profiles()             Sorted runnable profile names + default
   ab.config_files(profile_name)      Declared custom profile `config_files`
 
@@ -105,8 +113,10 @@ Normal-mode wheel / boundary `j`/`k` forwarding (`normal_scroll`,
 5. INTER-AGENT CLI                                          *agent-buffer-cli*
 
 Every spawned Agent receives `AGENT_BUFFER_CLI`, `AGENT_BUFFER_ADDR`,
-`AGENT_BUFFER_TOKEN`, `AGENT_BUFFER_PROFILE`, and `AGENT_BUFFER_SESSION_ID`
-(plus `AGENT_BUFFER_FRESH=1` when spawned with `fresh = true`) in its
+`AGENT_BUFFER_NVIM`, `AGENT_BUFFER_TOKEN`, `AGENT_BUFFER_PROFILE`, and
+`AGENT_BUFFER_SESSION_ID` (plus `AGENT_BUFFER_PARENT` for spawned helpers,
+`AGENT_BUFFER_FRESH=1` when spawned with `fresh = true`, and
+`AGENT_BUFFER_AUTO_APPROVE=1` when `auto_approve = true` appends flags) in its
 environment. Autocmd events fired: `User AgentBufferOpen`,
 `User AgentBufferActivity` (`data.busy = true|false`),
 `User AgentBufferExit`, and `User AgentBufferClosed`.
@@ -117,8 +127,8 @@ environment. Autocmd events fired: `User AgentBufferOpen`,
   "$AGENT_BUFFER_CLI" tell --all <msg>
   "$AGENT_BUFFER_CLI" read <target> [--lines N]
   "$AGENT_BUFFER_CLI" key <target> <key>
-  "$AGENT_BUFFER_CLI" wait <target> [--match S|--regex P|--stop-on-dialog|--idle-ms N|--print|--quiet-ms N|--timeout MS]
-  "$AGENT_BUFFER_CLI" spawn <profile> [--visible] [--cwd DIR] [msg]
+  "$AGENT_BUFFER_CLI" wait <target>|--all [--cwd DIR] [--lines N] [--match S|--regex P|--stop-on-dialog|--idle-ms N|--print|--quiet-ms N|--timeout MS]
+  "$AGENT_BUFFER_CLI" spawn <profile> [--visible] [--cwd DIR] [--stdin] [--no-submit] [msg]
 
 ==============================================================================
 6. PROFILES & OPTIONS                                 *agent-buffer-options*
@@ -140,8 +150,10 @@ Profile fields:
                     `{ up = "...", down = "..." }`
   `skill_prefix`    Native skill invocation prefix (`"/"`, `"$"`, `"/skill:"`,
                     or `false` to opt out of slash/skill syntax)
-  `skill_dir`       Primary skills directory read by this CLI (default
-                    `"~/.agents/skills"`; e.g. `"~/.claude/skills"`)
+  `skill_dir`       Optional primary skills directory read by this CLI
+                    (e.g. `"~/.claude/skills"`; omit when the CLI uses `"~/.agents/skills"`)
+  `auto_approve_args` Optional CLI flag list appended when spawned with
+                    `auto_approve = true` (e.g. `{"--auto"}` or `false` to opt out)
   `config_files`    Optional CLI config descriptors for `ab.config_files()`
 
 Key global `setup()` options:
@@ -150,8 +162,13 @@ Key global `setup()` options:
   `map_esc`                  Buffer-local smart `<Esc>` (default `true`)
   `close_on_exit`            `false` / `true` / `"success"` / `"always"`
   `notify_on_exit`           `"hidden"` (default) / `"always"` / `false`
+  `normal_hint`              Local WinBar cue in Normal mode when no external
+                             `winbar` is active (default `true`)
   `normal_scroll`            Forward mouse wheel in Normal Mode (`true`)
+  `normal_scroll_send`       Default wheel sequence kind (`"page"`)
   `normal_scroll_keys`       Forward boundary `j`/`k` in Normal Mode (`true`)
+  `normal_scroll_keys_send`  Key-scroll sequence kind (`"auto"`)
+  `scrollback`               Terminal buffer scrollback lines (`100000`)
   `ready_delay_ms` / `ready_quiet_ms` / `ready_timeout_ms`
                              First-screen wait bounds (`150` / `350` / `5000`)
   `submit_delay_ms`          Pause between paste body and `\r` on submit (`150`)

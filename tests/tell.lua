@@ -615,6 +615,71 @@ ok(standalone_idle.code == 0 and vim.trim(standalone_idle.output) == "idle",
 local bad_idle = run_cli({ "wait", "#" .. dlg_buf, "--idle-ms", "0" })
 ok(bad_idle.code ~= 0 and bad_idle.output:find("positive") ~= nil, "cli wait rejects non-positive --idle-ms")
 
+-- wait --all --cwd scopes dialog watching to the target project and ignores other projects
+local proj_a = vim.fn.tempname()
+local proj_b = vim.fn.tempname()
+vim.fn.mkdir(proj_a, "p")
+vim.fn.mkdir(proj_b, "p")
+local other_dlg = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_buf_set_lines(other_dlg, 0, -1, false, { "Other project prompt", "Esc to close" })
+state.set(other_dlg, { profile = "picky", status = "running", job_id = 1, cwd = proj_b })
+vim.api.nvim_buf_set_lines(dlg_buf, 0, -1, false, { "Allow Edit(src/app.lua)?", "1. Yes", "Esc to close" })
+state.set(dlg_buf, { profile = "picky", status = "running", job_id = 1, cwd = proj_a })
+
+local all_wait = run_cli({
+  "wait",
+  "--all",
+  "--cwd",
+  proj_a,
+  "--stop-on-dialog",
+  "--print",
+  "--timeout",
+  "3000",
+})
+ok(
+  all_wait.code == 0
+    and all_wait.output:find("^dialog picky@" .. dlg_buf .. "\r?\n%-%-%-\r?\n") ~= nil
+    and all_wait.output:find("Allow Edit(src/app.lua)?", 1, true) ~= nil,
+  "cli wait --all --cwd detects dialog on matching-project agent and prints its label + tail"
+)
+
+local bad_all_match = run_cli({ "wait", "--all", "--match", "DONE" })
+ok(
+  bad_all_match.code ~= 0 and bad_all_match.output:find("--match", 1, true) ~= nil,
+  "cli wait --all rejects unsupported --match option"
+)
+
+local bad_all_cwd = run_cli({ "wait", "--all", "--cwd", proj_a .. "/nonexistent_sub_xyz" })
+ok(
+  bad_all_cwd.code ~= 0 and bad_all_cwd.output:find("not a directory", 1, true) ~= nil,
+  "cli wait --all rejects nonexistent --cwd directory"
+)
+
+-- wait --all returns 'exited' immediately when zero matching agents are running (no full-timeout hang)
+local empty_proj = vim.fn.tempname()
+vim.fn.mkdir(empty_proj, "p")
+local empty_all_t0 = vim.uv.now()
+local empty_all = run_cli({
+  "wait",
+  "--all",
+  "--cwd",
+  empty_proj,
+  "--stop-on-dialog",
+  "--timeout",
+  "5000",
+})
+local empty_all_ms = vim.uv.now() - empty_all_t0
+ok(
+  empty_all.code == 0 and vim.trim(empty_all.output) == "exited" and empty_all_ms < 2500,
+  "cli wait --all returns 'exited' immediately when no watched agents exist in --cwd"
+)
+vim.fn.delete(empty_proj, "rf")
+
+state.del(other_dlg)
+vim.api.nvim_buf_delete(other_dlg, { force = true })
+vim.fn.delete(proj_a, "rf")
+vim.fn.delete(proj_b, "rf")
+
 state.del(dlg_buf)
 vim.api.nvim_buf_delete(dlg_buf, { force = true })
 

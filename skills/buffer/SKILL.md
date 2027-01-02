@@ -28,7 +28,7 @@ If the variable is set but the command reports `AGENT_BUFFER_ADDR is not set`, s
 "$AGENT_BUFFER_CLI" whoami
 ```
 
-`list` prints one running Agent per line: `<profile>@<bufnr>` plus status and cwd. `whoami` prints your own label, e.g. `pi@3`.
+`list` prints one running Agent per line: `<profile>@<bufnr>`, status, cwd, and optional `[busy]` / `[dialog]` tags. `whoami` prints your own label, e.g. `pi@3`.
 
 A target can be:
 
@@ -61,8 +61,9 @@ Options:
 - `--print` - `wait` only: print `---` and the final screen tail right after the status line (avoids an extra `read` turn).
 - `--help`, `-h` - print usage.
 - `--` - stop option parsing. Put it after the target before a message that contains a standalone `--force`, `--help`, etc.
-- `--all` - `tell` only: send to every running Agent but yourself.
-- `--visible` / `--cwd DIR` - `spawn` only: open a split, or run the helper in another directory.
+- `--all` - `tell`/`wait`: target every running Agent except yourself (`wait --all` accepts `--cwd DIR` to scope to one project).
+- `--visible` - `spawn` only: open the helper in a visible split.
+- `--cwd DIR` - `spawn` (run helper in another directory) and `wait --all` (scope to one project).
 
 Delivery is refused for an unknown or exited target, sending to yourself, an empty message, or a target showing a dialog/menu. `--force` overrides only the dialog check.
 
@@ -74,6 +75,7 @@ Delivery is refused for an unknown or exited target, sending to yourself, an emp
 "$AGENT_BUFFER_CLI" key claude@5 up-app        # SS3 arrow (up/down/left/right-app) for TUIs using application cursor keys
 "$AGENT_BUFFER_CLI" tell claude@5 --raw "1"    # answer an interactive prompt choice cleanly without [from ...] prefix
 "$AGENT_BUFFER_CLI" wait claude@5 --match "Done" --stop-on-dialog --idle-ms 15000 --timeout 60000
+"$AGENT_BUFFER_CLI" wait --all --cwd . --stop-on-dialog --timeout 60000 --print   # watch all project agents for dialogs
 "$AGENT_BUFFER_CLI" tell --all "the build is green again"   # every running agent but yourself
 "$AGENT_BUFFER_CLI" spawn codex --cwd ../other-repo "review the diff"
 ```
@@ -81,16 +83,16 @@ Delivery is refused for an unknown or exited target, sending to yourself, an emp
 - `read` prints the last `--lines` rows (default 40, max 200) with the blank screen padding trimmed. After the target exits, keep reading the same label; that is how you pick up a helper's final answer.
 - `key` sends a single key press, not text: use it to close a menu, interrupt a runaway turn, navigate choices, or confirm.
 - `tell --all` broadcasts the same message to every running Agent except you and prints one result per target; it exits non-zero if any delivery failed.
-- `wait` without `--match` / `--regex` only waits for **quiet**, not for completion: an Agent that thinks longer than `--quiet-ms` (default 1000) looks finished. Prefer `--match` when you need a real signal, optionally paired with `--stop-on-dialog` and/or `--idle-ms N` to wake up early when an interactive prompt stalls the target. It reports `matched`, `dialog`, `idle`, `quiet`, or `exited (code N)` and exits 0 in all those cases; a timeout or bad arguments exit non-zero. `--match` is a literal substring; `--regex` is a Lua pattern (not PCRE). Both only see the last `--lines` rows (default 60), so a marker that scrolled far up will be missed.
-- `spawn` starts a helper Agent, hidden by default (`--visible` opens a split, `--cwd` picks its directory), sends it an initial message, and reports its exit back to you as a normal message. The helper stays hidden and unlisted, but its label works with `read`, `tell` and `key`; use `read` on it after the exit report to collect the result. It is not a way to run two prompts in parallel on the same conversation.
+- `wait` without `--match` / `--regex` only waits for **quiet**, not for completion: an Agent that thinks longer than `--quiet-ms` (default 1000) looks finished. Prefer `--match` when you need a real signal, optionally paired with `--stop-on-dialog` and/or `--idle-ms N` to wake up early when an interactive prompt stalls the target. Single-target `wait` reports `matched`, `dialog`, `idle`, `quiet`, `exited (code N)`, or `exited (buffer closed)`; `wait --all` reports `dialog <profile>@<bufnr>`, `idle`, `quiet`, or `exited` (when no targets remain). All of these exit 0; a timeout or bad arguments exit non-zero. `--match` is a literal substring; `--regex` is a Lua pattern (not PCRE). Both only see the last `--lines` rows (default 60), so a marker that scrolled far up will be missed.
+- `spawn` starts a fresh helper Agent (stripping session-resume flags by default for an isolated session), hidden by default (`--visible` opens a split, `--cwd` picks its directory), sends it an initial message, and reports its exit back to you as a normal message. The helper stays hidden and unlisted, but its label works with `read`, `tell` and `key`; use `read` on it after the exit report to collect the result. It is not a way to run two prompts in parallel on the same conversation.
 
 ## Limits
 
 - `tell` is fire-and-forget: it returns after the input is sent and does not wait for, or return, the target's answer. Do not poll or block on a reply.
 - The target must already be accepting input. An Agent that is still starting can lose the message.
 - An unfinished draft in the target's input box is not detected: the message is pasted into it and submitted as it stands.
-- Whether the target is busy generating a reply is not detected; the message is still pasted and submitted.
-- The guard for `opencode` / `copilot` uses a live cursor marker and only works while the target is the focused Terminal Buffer. Other profiles rely on visible dialog hints/patterns.
+- `tell` does not refuse delivery while the target is `[busy]` generating a reply; the message is still pasted and submitted.
+- Profiles that rely on `input_marker` use the live cursor marker while focused; background dialog detection relies on `dialog_hint` / `dialog_pattern` (all built-in profiles declare visible hints/patterns).
 - The client has no timeout while talking to Neovim: if Neovim is blocked in a prompt, the command waits until Neovim is free.
 
 ## Etiquette

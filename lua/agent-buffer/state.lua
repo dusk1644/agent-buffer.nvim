@@ -1,7 +1,21 @@
 local M = {}
 
+M.BUSY_WINDOW_MS = 2000
+
 -- bufnr -> { job_id, token, profile, status, exit_code, cwd, started_at }
 M.buffers = {}
+
+---Return true when an Agent buffer has emitted terminal output within `M.BUSY_WINDOW_MS`.
+---@param meta table|nil
+---@param now? integer
+---@return boolean
+function M.is_busy(meta, now)
+  if type(meta) ~= "table" or meta.status ~= "running" or type(meta.last_output_at) ~= "number" then
+    return false
+  end
+  now = now or (vim.uv and vim.uv.now() or (os.time() * 1000))
+  return (now - meta.last_output_at) < M.BUSY_WINDOW_MS
+end
 
 local focus_seq = 0
 local focus_order = {}
@@ -22,12 +36,19 @@ end
 
 ---最近聚焦过的存活 Agent Buffer（从 focus_order 实时计算，首个退出后自动回落到次近焦点）。
 ---@param profile? string 给了就只在该 profile 内找
+---@param opts? { only_listed?: boolean }
 ---@return integer|nil
-function M.last_focused(profile)
+function M.last_focused(profile, opts)
+  local only_listed = type(opts) == "table" and opts.only_listed == true
   local best_buf, best_seq = nil, 0
   for bufnr, seq in pairs(focus_order) do
     local meta = M.buffers[bufnr]
-    if meta and M.is_running(bufnr) and (profile == nil or meta.profile == profile) then
+    if
+      meta
+      and M.is_running(bufnr)
+      and (profile == nil or meta.profile == profile)
+      and (not only_listed or vim.bo[bufnr].buflisted)
+    then
       if seq > best_seq then
         best_buf, best_seq = bufnr, seq
       end
@@ -86,7 +107,7 @@ function M.prune()
 end
 
 ---Find the most recently started valid Agent buffer matching optional profile/status/listing criteria.
----@param opts? { profile?: string, only_running?: boolean, prefer_listed?: boolean }
+---@param opts? { profile?: string, only_running?: boolean, prefer_listed?: boolean, only_listed?: boolean }
 ---@return integer|nil
 local function find_latest(opts)
   opts = opts or {}
@@ -97,6 +118,7 @@ local function find_latest(opts)
       vim.api.nvim_buf_is_valid(bufnr)
       and (not opts.profile or info.profile == opts.profile)
       and (not opts.only_running or info.status == "running")
+      and (not opts.only_listed or vim.bo[bufnr].buflisted)
     then
       local t = info.started_at or 0
       if not opts.prefer_listed or vim.bo[bufnr].buflisted then
@@ -117,10 +139,17 @@ function M.find_latest_alive(profile)
   return find_latest({ profile = profile, only_running = true, prefer_listed = true })
 end
 
----Most recently started live Agent buffer across all profiles (deterministic tie-break by bufnr).
+---Most recently started listed foreground Agent buffer for `profile` (never hijacks unlisted background helpers/daemons).
+---@param profile? string
 ---@return integer|nil
-function M.find_latest_alive_any()
-  return find_latest({ only_running = true })
+function M.find_latest_alive_listed(profile)
+  return find_latest({ profile = profile, only_running = true, only_listed = true })
+end
+
+---Most recently started listed foreground Agent buffer across all profiles.
+---@return integer|nil
+function M.find_latest_alive_any_listed()
+  return find_latest({ only_running = true, only_listed = true })
 end
 
 ---Snapshot list of valid tracked buffers (returns `{ bufnr, meta }[]` so callers never mutate `M.buffers`).

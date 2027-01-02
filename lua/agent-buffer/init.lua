@@ -7,6 +7,7 @@ local input = require("agent-buffer.input")
 local io_mod = require("agent-buffer.io")
 local lifecycle = require("agent-buffer.lifecycle")
 local message = require("agent-buffer.message")
+local screen = require("agent-buffer.screen")
 local state = require("agent-buffer.state")
 local window = require("agent-buffer.window")
 
@@ -14,6 +15,25 @@ local M = {}
 
 local function notify(msg, level)
   vim.notify("agent-buffer: " .. msg, level or vim.log.levels.INFO)
+end
+
+local function buffer_in_dialog(bufnr, info)
+  return screen.buffer_in_dialog(bufnr, info, config.options and config.options.profiles)
+end
+
+local function deliver_prompt(bufnr, prompt, submit, wait_via_send)
+  if type(prompt) ~= "string" or prompt == "" then
+    return
+  end
+  local clean = message.sanitize(prompt)
+  if not clean:find("%S") then
+    return
+  end
+  if wait_via_send then
+    M.send(clean, { bufnr = bufnr, submit = submit == true, wait_ready = true })
+  else
+    io_mod.send_when_ready(M, bufnr, clean, submit == true)
+  end
 end
 
 -- Re-export scroll sequence builder and direct I/O primitives
@@ -33,7 +53,8 @@ function M.open(profile_name, opts)
   profile_name = profile_name or config.options.default_profile
   state.prune()
 
-  local existing = state.find_latest_alive(profile_name)
+  -- Reuse only listed interactive buffers so foreground opens never hijack unlisted background spawns
+  local existing = state.find_latest_alive_listed(profile_name)
   if existing and vim.api.nvim_buf_is_valid(existing) then
     local previous_win = vim.api.nvim_get_current_win()
     local placeholder = window.open_for(opts.smods)
@@ -57,27 +78,15 @@ function M.open(profile_name, opts)
     if config.options.auto_insert and opts.defer_insert ~= true then
       vim.cmd.startinsert()
     end
-    if type(opts.prompt) == "string" and opts.prompt ~= "" then
-      local prompt = message.sanitize(opts.prompt)
-      if prompt:find("%S") then
-        if io_mod.is_waiting_ready(existing) then
-          io_mod.send_when_ready(M, existing, prompt, opts.submit == true)
-        else
-          M.send(prompt, { bufnr = existing, submit = opts.submit == true })
-        end
-      end
-    end
+    deliver_prompt(existing, opts.prompt, opts.submit == true, true)
     return existing
   end
 
   local bufnr = lifecycle.create_buffer(M, profile_name, opts.smods, opts.cwd, {
     defer_insert = opts.defer_insert == true,
   })
-  if bufnr and type(opts.prompt) == "string" and opts.prompt ~= "" then
-    local prompt = message.sanitize(opts.prompt)
-    if prompt:find("%S") then
-      io_mod.send_when_ready(M, bufnr, prompt, opts.submit == true)
-    end
+  if bufnr then
+    deliver_prompt(bufnr, opts.prompt, opts.submit == true, false)
   end
   return bufnr
 end
@@ -85,7 +94,13 @@ end
 function M.new(profile_name, opts)
   opts = opts or {}
   profile_name = profile_name or config.options.default_profile
-  return lifecycle.create_buffer(M, profile_name, opts.smods, opts.cwd)
+  local bufnr = lifecycle.create_buffer(M, profile_name, opts.smods, opts.cwd, {
+    defer_insert = opts.defer_insert == true,
+  })
+  if bufnr then
+    deliver_prompt(bufnr, opts.prompt, opts.submit == true, false)
+  end
+  return bufnr
 end
 
 function M.restart(opts)
@@ -131,7 +146,7 @@ end
 ---Public runtime status snapshot for an Agent buffer (nil if not an agent buffer).
 ---Preferred integration API for statusline, workflow, and product layers.
 ---@param bufnr? integer
----@return { bufnr: integer, profile: string, session_id?: string, fresh: boolean, status: string, running: boolean, exit_code?: integer, cwd?: string, started_at?: integer, focused_at?: integer }|nil
+---@return { bufnr: integer, profile: string, session_id?: string, fresh: boolean, auto_approve: boolean, status: string, running: boolean, busy: boolean, in_dialog: boolean, last_output_at?: integer, exit_code?: integer, cwd?: string, started_at?: integer, focused_at?: integer }|nil
 function M.status(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if type(bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(bufnr) then
@@ -141,18 +156,16 @@ function M.status(bufnr)
   if type(info) ~= "table" then
     return nil
   end
-  local now = vim.uv and vim.uv.now() or (os.time() * 1000)
-  local busy = info.status == "running"
-    and type(info.last_output_at) == "number"
-    and (now - info.last_output_at) < 2000
   return {
     bufnr = bufnr,
     profile = info.profile,
     session_id = info.session_id,
     fresh = info.fresh == true,
+    auto_approve = info.auto_approve == true,
     status = info.status,
     running = info.status == "running",
-    busy = busy,
+    busy = state.is_busy(info),
+    in_dialog = buffer_in_dialog(bufnr, info),
     last_output_at = info.last_output_at,
     exit_code = info.exit_code,
     cwd = info.cwd,
@@ -209,8 +222,11 @@ function M.list()
       profile = info.profile,
       session_id = info.session_id,
       fresh = info.fresh == true,
+      auto_approve = info.auto_approve == true,
       job_id = info.job_id,
       status = info.status,
+      busy = state.is_busy(info),
+      in_dialog = buffer_in_dialog(entry.bufnr, info),
       exit_code = info.exit_code,
       cwd = info.cwd,
       started_at = info.started_at,
@@ -241,7 +257,8 @@ function M.spawn(profile_name, opts)
   if not profile or not profile.cmd or #profile.cmd == 0 then
     return nil, ("profile '%s' is not configured"):format(tostring(profile_name))
   end
-  local is_visible = opts.visible == true
+  local has_win = type(opts.win) == "number" and vim.api.nvim_win_is_valid(opts.win)
+  local is_visible = opts.visible == true or (opts.visible ~= false and has_win)
   window.wire_options()
   local parent = message.buffer_of_token(opts.parent_token)
   local bufnr = vim.api.nvim_create_buf(true, false)
@@ -251,6 +268,7 @@ function M.spawn(profile_name, opts)
     local job_id, err = lifecycle.start_job_in_buffer(bufnr, profile_name, opts.cwd, {
       focus = false,
       fresh = opts.fresh == true,
+      auto_approve = opts.auto_approve == true,
       env = opts.env,
       parent_label = parent and message.label(parent) or nil,
       report_to = parent,
@@ -270,13 +288,16 @@ function M.spawn(profile_name, opts)
         vim.api.nvim_set_current_win(opts.win)
         window.remember_sidescrolloff(opts.win)
         vim.api.nvim_win_set_buf(opts.win, bufnr)
+        state.focus(bufnr)
         window.sync_sidescrolloff(opts.win)
+        window.sync_normal_hint(opts.win)
       else
         local placeholder = window.open_for({ vertical = true })
         local win = vim.api.nvim_get_current_win()
         window.remember_sidescrolloff(win)
         vim.api.nvim_set_current_buf(bufnr)
         window.sync_sidescrolloff(win)
+        window.sync_normal_hint(win)
         window.delete_placeholder(placeholder)
       end
     end)
@@ -287,12 +308,7 @@ function M.spawn(profile_name, opts)
       )
     end
   end
-  if opts.prompt and opts.prompt ~= "" then
-    local prompt = message.sanitize(opts.prompt)
-    if prompt:find("%S") then
-      io_mod.send_when_ready(M, bufnr, prompt, opts.submit ~= false)
-    end
-  end
+  deliver_prompt(bufnr, opts.prompt, opts.submit ~= false, false)
   return bufnr
 end
 

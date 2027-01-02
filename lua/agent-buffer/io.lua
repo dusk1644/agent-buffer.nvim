@@ -24,6 +24,9 @@ local function cancel_pending_submit(bufnr, flush)
     local cur = state.get(bufnr)
     if cur and cur.status == "running" and cur.job_id == entry.job_id then
       pcall(vim.fn.chansend, entry.job_id, "\r")
+      if type(entry.on_done) == "function" then
+        entry.on_done(true)
+      end
     end
   end
 end
@@ -32,14 +35,18 @@ function M.is_waiting_ready(bufnr)
   return ready_timers[bufnr] ~= nil
 end
 
-function M.cancel_ready_timer(bufnr)
-  cancel_pending_submit(bufnr, false)
+local function clear_ready_wait(bufnr)
   local id = ready_timers[bufnr]
   if id then
     pcall(vim.fn.timer_stop, id)
     ready_timers[bufnr] = nil
   end
   ready_queues[bufnr] = nil
+end
+
+function M.cancel_ready_timer(bufnr)
+  cancel_pending_submit(bufnr, false)
+  clear_ready_wait(bufnr)
 end
 
 local function notify(msg, level)
@@ -64,19 +71,66 @@ local function chansend(job_id, data, opts)
   return true
 end
 
+local function resolve_ready_spec(profile_name, warn_invalid)
+  local gopts = config.options
+  local profile = profile_name and gopts.profiles[profile_name] or {}
+  local min_delay = gopts.ready_delay_ms or 150
+  local quiet_ms = type(gopts.ready_quiet_ms) == "number" and gopts.ready_quiet_ms or 350
+  local timeout = gopts.ready_timeout_ms or 5000
+  local on_invalid = warn_invalid and function(bad)
+    notify(
+      ("profile '%s': ready_pattern is not a valid Lua pattern, ignored: %s"):format(
+        tostring(profile_name),
+        tostring(bad)
+      ),
+      vim.log.levels.WARN
+    )
+  end or nil
+  local pattern = profile.ready_pattern ~= nil and screen.normalize_patterns(profile.ready_pattern, on_invalid) or nil
+  local settle_ms = pattern and math.min(quiet_ms, min_delay) or quiet_ms
+  return min_delay, quiet_ms, timeout, pattern, settle_ms
+end
+
 function M.send(text, opts)
   opts = opts or {}
   local bufnr = opts.bufnr or vim.api.nvim_get_current_buf()
   local meta = state.get(bufnr)
   if not meta or not meta.job_id then
-    notify("buffer is not an agent buffer", vim.log.levels.WARN)
+    if not opts.silent then
+      notify("buffer is not an agent buffer", vim.log.levels.WARN)
+    end
     return false
   end
   if meta.status ~= "running" then
-    notify("agent job is not running", vim.log.levels.WARN)
+    if not opts.silent then
+      notify("agent job is not running", vim.log.levels.WARN)
+    end
     return false
   end
   text = message.sanitize(text)
+  if opts.wait_ready == true and text ~= "" then
+    local uv = vim.uv or vim.loop
+    local now = uv and uv.now() or (os.time() * 1000)
+    local min_delay, _, timeout, pattern, settle_ms = resolve_ready_spec(meta.profile, false)
+    local elapsed = type(meta.started_at) == "number" and (now - meta.started_at) or timeout
+    local quiet_elapsed = type(meta.last_output_at) == "number" and (now - meta.last_output_at) or settle_ms
+    local already_ready = false
+    if not M.is_waiting_ready(bufnr) then
+      if elapsed >= timeout then
+        already_ready = true
+      elseif elapsed >= min_delay and quiet_elapsed >= settle_ms then
+        local tail = table.concat(screen.trimmed_tail(bufnr, 60), "\n")
+        already_ready = screen.is_ready(tail, pattern)
+      end
+    end
+    if not already_ready then
+      M.send_when_ready({ send = M.send }, bufnr, text, opts.submit == true, {
+        submit_delay_ms = opts.submit_delay_ms,
+        silent = opts.silent,
+      })
+      return true
+    end
+  end
   -- Flush any delayed CR from an immediately preceding send() before writing new input so FIFO order holds.
   cancel_pending_submit(bufnr, true)
   if text == "" then
@@ -103,15 +157,15 @@ function M.send(text, opts)
     local tid
     tid = vim.fn.timer_start(delay_ms, function()
       local entry = pending_submits[bufnr]
-      local on_done = entry and entry.on_done or nil
-      if entry and entry.timer == tid then
-        pending_submits[bufnr] = nil
+      if not entry or entry.timer ~= tid then
+        return
       end
+      pending_submits[bufnr] = nil
       local cur = state.get(bufnr)
-      if cur and cur.status == "running" and cur.job_id == job_id then
-        chansend(job_id, "\r", { silent = true })
-        if type(on_done) == "function" then
-          on_done()
+      if cur and cur.status == "running" and cur.job_id == entry.job_id then
+        chansend(entry.job_id, "\r", { silent = true })
+        if type(entry.on_done) == "function" then
+          entry.on_done(false)
         end
       end
     end)
@@ -183,16 +237,21 @@ function M.read(bufnr, opts)
   local lines = math.max(1, math.min(200, math.floor(tonumber(opts.lines) or 40)))
   local pad = math.max(200, vim.o.lines or 0)
   local tail = screen.tail(bufnr, lines + pad)
-  while #tail > 0 and tail[#tail]:match("^%s*$") do
-    tail[#tail] = nil
+  local last = #tail
+  while last > 0 and tail[last]:match("^%s*$") do
+    last = last - 1
   end
-  while #tail > lines do
-    table.remove(tail, 1)
+  if last == 0 then
+    return "", nil
   end
-  while #tail > 0 and tail[1]:match("^%s*$") do
-    table.remove(tail, 1)
+  local first = math.max(1, last - lines + 1)
+  while first <= last and tail[first]:match("^%s*$") do
+    first = first + 1
   end
-  return table.concat(tail, "\n"), nil
+  if first > last then
+    return "", nil
+  end
+  return table.concat(tail, "\n", first, last), nil
 end
 
 local function target_agent_bufnr(opts)
@@ -206,17 +265,17 @@ local function target_agent_bufnr(opts)
     return nil
   end
   if opts.profile then
-    local focused = state.last_focused(opts.profile)
+    local focused = state.last_focused(opts.profile, { only_listed = true })
     if state.is_running(focused) then
       return focused
     end
-    return state.find_latest_alive(opts.profile)
+    return state.find_latest_alive_listed(opts.profile)
   end
-  local focused = state.last_focused()
+  local focused = state.last_focused(nil, { only_listed = true })
   if state.is_running(focused) then
     return focused
   end
-  return state.find_latest_alive_any()
+  return state.find_latest_alive_any_listed()
 end
 
 function M.send_line(api, opts)
@@ -309,45 +368,25 @@ function M.send_command(api, args, cmd)
   return api.send(text, { bufnr = target, submit = submit })
 end
 
-function M.send_when_ready(api, bufnr, text, submit)
+function M.send_when_ready(api, bufnr, text, submit, extra_opts)
   local uv = vim.uv or vim.loop
-  local opts = config.options
-  local profile_name = (state.get(bufnr) or {}).profile
-  local profile = profile_name and opts.profiles[profile_name] or {}
-  local raw_pattern = profile.ready_pattern
-  local pattern = nil
-  if raw_pattern ~= nil then
-    if type(raw_pattern) == "string" or type(raw_pattern) == "table" then
-      pattern = screen.normalize_patterns(raw_pattern, function(bad)
-        notify(
-          ("profile '%s': ready_pattern is not a valid Lua pattern, ignored: %s"):format(
-            tostring(profile_name),
-            tostring(bad)
-          ),
-          vim.log.levels.WARN
-        )
-      end)
-    else
-      notify(
-        ("profile '%s': ready_pattern is not a valid Lua pattern, ignored: %s"):format(
-          tostring(profile_name),
-          tostring(raw_pattern)
-        ),
-        vim.log.levels.WARN
-      )
-    end
-  end
-  local min_delay = opts.ready_delay_ms or 150
-  local quiet_ms = type(opts.ready_quiet_ms) == "number" and opts.ready_quiet_ms or 350
-  local timeout = opts.ready_timeout_ms or 5000
-  local started = uv.now()
+  local cur_meta = state.get(bufnr) or {}
+  local min_delay, _, timeout, pattern, settle_ms = resolve_ready_spec(cur_meta.profile, true)
+  local now_init = uv.now()
+  local started = type(cur_meta.started_at) == "number" and cur_meta.started_at or now_init
   local last_tail = nil
-  local last_change_at = started
-  local token = (state.get(bufnr) or {}).job_id
+  local last_change_at = now_init
+  local token = cur_meta.job_id
+  local item_entry = {
+    text = text,
+    submit = submit,
+    submit_delay_ms = type(extra_opts) == "table" and extra_opts.submit_delay_ms or nil,
+    silent = type(extra_opts) == "table" and extra_opts.silent or nil,
+  }
 
   local existing = ready_queues[bufnr]
   if ready_timers[bufnr] and existing and existing.token == token then
-    existing.items[#existing.items + 1] = { text = text, submit = submit }
+    existing.items[#existing.items + 1] = item_entry
     return
   end
 
@@ -360,10 +399,10 @@ function M.send_when_ready(api, bufnr, text, submit)
     end
   end
 
-  M.cancel_ready_timer(bufnr)
+  clear_ready_wait(bufnr)
   ready_queues[bufnr] = {
     token = token,
-    items = { { text = text, submit = submit } },
+    items = { item_entry },
   }
   timer_id = vim.fn.timer_start(60, function()
     if ready_timers[bufnr] ~= timer_id then
@@ -380,13 +419,12 @@ function M.send_when_ready(api, bufnr, text, submit)
       local elapsed = now - started
       local ready = false
       if alive then
-        local tail = table.concat(screen.tail(bufnr), "\n")
+        local tail = table.concat(screen.trimmed_tail(bufnr, 60), "\n")
         if tail ~= last_tail then
           last_tail = tail
           last_change_at = now
         end
         if elapsed >= min_delay and screen.is_ready(tail, pattern) then
-          local settle_ms = pattern and math.min(quiet_ms, min_delay) or quiet_ms
           ready = settle_ms <= 0 or (now - last_change_at) >= settle_ms
         end
       end
@@ -395,24 +433,33 @@ function M.send_when_ready(api, bufnr, text, submit)
         stop_own()
         if alive and pending and #pending.items > 0 then
           local items = pending.items
-          local function drain(idx)
+          local function drain(idx, immediate)
             local item = items[idx]
             if not item then
               return
             end
-            api.send(item.text, { bufnr = bufnr, submit = item.submit })
+            local send_opts = {
+              bufnr = bufnr,
+              submit = item.submit,
+              submit_delay_ms = item.submit_delay_ms,
+              silent = item.silent,
+            }
+            if immediate then
+              send_opts.submit_delay_ms = 0
+            end
+            api.send(item.text, send_opts)
             if idx < #items then
               local ps = pending_submits[bufnr]
-              if ps then
-                ps.on_done = function()
-                  drain(idx + 1)
+              if ps and not immediate then
+                ps.on_done = function(flush_now)
+                  drain(idx + 1, flush_now)
                 end
               else
-                drain(idx + 1)
+                drain(idx + 1, immediate)
               end
             end
           end
-          drain(1)
+          drain(1, false)
         end
       end
     end)

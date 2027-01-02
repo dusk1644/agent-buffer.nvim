@@ -133,20 +133,10 @@ local function resolve(target, allow_exited)
   return nil, ("%s '%s' (use 'list' to see targets)"):format(prefix, target)
 end
 
-local function is_busy(meta)
-  if type(meta) ~= "table" or meta.status ~= "running" or type(meta.last_output_at) ~= "number" then
-    return false
-  end
-  local now = vim.uv and vim.uv.now() or (os.time() * 1000)
-  return (now - meta.last_output_at) < 2000
-end
+local is_busy = state.is_busy
 
 local function buffer_in_dialog(bufnr, meta)
-  if type(meta) ~= "table" or meta.status ~= "running" then
-    return false
-  end
-  local profile = config.options.profiles[meta.profile] or {}
-  return screen.in_dialog(bufnr, profile)
+  return screen.buffer_in_dialog(bufnr, meta, config.options and config.options.profiles)
 end
 
 ---仍存活的 Agent 列表，供发送方挑选收件人。

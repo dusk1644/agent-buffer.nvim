@@ -9,21 +9,44 @@ function M.tail(bufnr, count)
   return vim.api.nvim_buf_get_lines(bufnr, math.max(0, total - (count or 60)), total, false)
 end
 
+---Buffer 末尾若干行，先裁掉终端底部空白填充行再取最后 `count` 行。
+---用于隐藏终端（无窗口）及超高终端的首屏检测，避免被 PTY 空白填充把真实输出顶出采样窗口。
+---@param bufnr integer
+---@param count? integer 缺省 60 行
+---@return string[]
+function M.trimmed_tail(bufnr, count)
+  local want = count or 60
+  local scan = math.max(want + 160, (vim.o.lines or 0) + 40)
+  local raw = M.tail(bufnr, scan)
+  local last = #raw
+  while last > 0 and not raw[last]:find("%S") do
+    last = last - 1
+  end
+  if last == 0 then
+    return {}
+  end
+  local start = math.max(1, last - want + 1)
+  local out = {}
+  for i = start, last do
+    out[#out + 1] = raw[i]
+  end
+  return out
+end
+
 ---当前一屏的行：优先用显示该 Buffer 的窗口高度（inline 模式下更早的输出留在
----回滚区，拿它判断弹窗会把早已关闭的菜单当成还开着）；没有窗口时保守取 24 行，
----缩小历史误匹配的范围。
+---回滚区，拿它判断弹窗会把早已关闭的菜单当成还开着）；没有窗口时裁掉底部空白
+---填充再取 24 行，避免隐藏 PTY 高度 > 24 时漏掉首屏弹窗。
 ---@param bufnr integer
 ---@return string[]
 local function screen_lines(bufnr)
-  local rows = nil
   local wins = vim.fn.win_findbuf(bufnr)
   if type(wins) == "table" and #wins > 0 then
     local ok, height = pcall(vim.api.nvim_win_get_height, wins[1])
     if ok and type(height) == "number" and height > 0 then
-      rows = height
+      return M.tail(bufnr, height)
     end
   end
-  return M.tail(bufnr, rows or 24)
+  return M.trimmed_tail(bufnr, 24)
 end
 
 ---光标所在行、光标左侧是否出现任一标记（输入框左边框）。
@@ -134,6 +157,9 @@ function M.normalize_strings(v, on_invalid)
   elseif type(v) == "table" and #v > 0 then
     list = v
   else
+    if v ~= nil and v ~= false and on_invalid then
+      on_invalid(v)
+    end
     return nil
   end
   local out = {}
@@ -158,6 +184,9 @@ function M.normalize_patterns(v, on_invalid)
   elseif type(v) == "table" and #v > 0 then
     list = v
   else
+    if v ~= nil and v ~= false and on_invalid then
+      on_invalid(v)
+    end
     return nil
   end
   local out = {}
@@ -213,6 +242,19 @@ function M.in_dialog(bufnr, profile, opts)
     return false
   end
   return not M.cursor_in_input_box(opts.win or vim.api.nvim_get_current_win(), markers)
+end
+
+---Running agent buffer dialog check shared by public `status()` and inter-agent RPC.
+---@param bufnr integer
+---@param meta table|nil
+---@param profiles table|nil
+---@return boolean
+function M.buffer_in_dialog(bufnr, meta, profiles)
+  if type(meta) ~= "table" or meta.status ~= "running" then
+    return false
+  end
+  local prof = type(profiles) == "table" and profiles[meta.profile] or {}
+  return M.in_dialog(bufnr, prof)
 end
 
 return M

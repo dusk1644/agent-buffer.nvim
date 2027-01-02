@@ -112,7 +112,7 @@ Agent 之间还能通过 Neovim 互发消息、群发、读输出、发按键、
 
 **内置常用 Agent profile，开箱即用**（无需手写）：`pi`、`claude`、`opencode`、`codex`、`copilot`（GitHub Copilot CLI）、`agy`（Google Antigravity CLI）。
 命令按 OS 自动适配（Windows 用 `.cmd`/`.exe` 变体避 E903，macOS/Linux 用原命令名）。
-默认 profile 不填时自动挑 `claude`（否则取第一个）。
+默认 profile 不填时优先选 `PATH` 上可运行的 `claude`，其次取第一个可运行的 profile（否则回退到已配置列表）。
 
 想覆盖或追加 profile、加会话恢复，传 `profiles`（与内置**深度合并**，同名覆盖、新增追加）：
 
@@ -138,6 +138,7 @@ require("agent-buffer").setup({
 | `notify_on_exit` | `"hidden"` | `"hidden"` 只在没有窗口显示该 Agent 时通知（后台跑完不会没声没息）；`"always"` 你正看着也通知；`false` 从不。通知带 profile、退出码和运行时长。Restart/Kill 与退出 Neovim 保持静默 |
 | `ready_delay_ms` / `ready_quiet_ms` / `ready_timeout_ms` | `150` / `350` / `5000` | `open_current_file` / `spawn` 等 Agent 首屏出现并稳定后再发送初始文本；profile 的 `ready_pattern`（字符串或 Lua pattern 列表）可指定精确特征 |
 | `submit_delay_ms` | `150` | `submit = true` 时正文 / bracketed paste 与 `\r` 之间的间隔，避免 TUI 粘贴检测吞掉回车（设为 `0` 可恢复单次写入） |
+| `normal_hint` | `true` | Agent Buffer 处于 Normal 模式时在本地 WinBar 高亮提示（`NORMAL · i to type`，`AgentBufferNormalBar` 高亮）；检测到外部/用户自定义 `winbar` 时自动让权不覆盖 |
 | `normal_scroll_keys` | `true` | `j`/`k` 先原生移动，到 Buffer 边界后把剩余次数转发给 Agent |
 
 不配 `ready_pattern` 时，出现任意非空白输出就算「就绪」。若 Agent 先打 banner 再进 raw mode，粘贴仍可能丢；
@@ -187,11 +188,11 @@ Agent 就是普通 Terminal Buffer：`<C-\><C-n>` 返回 Normal，`:hide`/`:spli
 
 | Profile | 如何识别弹窗 |
 |---|---|
-| `opencode`、`copilot` | 终端光标所在行、光标左侧**没有**输入框边框 `┃` |
-| `claude` | 屏幕底部附近出现 `Esc to close` / `Esc to clear` |
+| `opencode`、`copilot` | 聚焦时终端光标所在行、光标左侧**没有**输入框边框 `┃`，或底部附近出现弹窗提示（`opencode`：`esc to cancel` / `esc to close` / `allow once`；`copilot`：`esc to cancel` / `do you want to`） |
+| `claude` | 屏幕底部附近出现 `Esc to close` / `Esc to clear` / `Esc to cancel` / `Do you want to proceed?` |
 | `pi` | `/resume` 的搜索行，或底部附近出现 `escape/ctrl+c to cancel` |
-| `codex` | 底部附近出现 `esc clear search/close` / `esc back` |
-| `agy` | 底部附近出现 `Keyboard:` / `Clear Search/Exit` / `esc to cancel` / `esc to dismiss` / `esc dismiss` / `esc to close` |
+| `codex` | 底部附近出现 `esc clear search/close` / `esc back` / `esc to cancel` / `press enter to confirm` |
+| `agy` | 底部附近出现 `Keyboard:` / `needs you` / `Clear Search/Exit` / `esc to cancel` / `esc to dismiss` / `esc dismiss` / `esc to close` 等提示 |
 
 自定义 profile 可任选以下判据开启：
 
@@ -203,6 +204,9 @@ profiles = {
     dialog_hint = "esc to close",      -- 底部 5 行非空行出现 => 弹窗（不分大小写）
     dialog_pattern = "\n>[^\n]*\n",    -- 可见文本（行间 "\n" 连接）匹配该 Lua pattern => 弹窗
     scroll_send = "arrow",            -- j/k 到 buffer 边界后转发什么（page/arrow/sgr/x10/opencode_line 或 { up = "...", down = "..." }）
+    skill_prefix = "/",               -- 原生 Skill 调用前缀（"/"、"$"、"/skill:" 或 false）
+    skill_dir = "~/.agents/skills",   -- 该 CLI 读取的主 Skill 目录
+    auto_approve_args = { "--auto" }, -- 可选：`auto_approve = true` 启动时追加的原生参数列表（或 false 显式禁用）
     config_files = {                  -- 可选：供 ab.config_files() 暴露的 CLI 配置文件元数据
       { label = "MyAgent config", scope = "global", path = "~/.myagent/config.json" },
     },
@@ -260,6 +264,7 @@ EOF
 "$AGENT_BUFFER_CLI" tell claude@5 --raw "1"      # 无 [from ...] 前缀原样输入（自动穿透弹窗保护，适合回选交互提示）
 "$AGENT_BUFFER_CLI" wait claude@5 --quiet-ms 1500        # 等它不再输出
 "$AGENT_BUFFER_CLI" wait claude@5 --match "Done" --stop-on-dialog --idle-ms 15000 --timeout 600000
+"$AGENT_BUFFER_CLI" wait --all --cwd . --stop-on-dialog --print --timeout 60000
 "$AGENT_BUFFER_CLI" tell --all "构建已经恢复"     # 发给除自己之外所有运行中的 Agent
 "$AGENT_BUFFER_CLI" spawn codex --cwd ../other-repo "审一下改动"
 "$AGENT_BUFFER_CLI" spawn codex --visible "审一下 src/api.lua 的改动"
@@ -270,26 +275,26 @@ EOF
 思考时间超过 `--quiet-ms`（默认 1000）时也会被当成结束，要判断真正完成请用 `--match`。`--match` 是纯文本子串，`--regex` 是 **Lua pattern**（不是 PCRE：用 `%d`、`%s` 这类写法）；两者都只看
 最后 `--lines` 行（`wait` 默认 60），滚出窗口的标记看不到。
 
-`spawn` 让一个 Agent 拉起另一个 Agent：默认隐藏（不开窗口、不抢焦点、不进 `:ls`），加 `--visible` 才分屏
+`spawn` 让一个 Agent 拉起另一个 Agent（默认剥离 `-c` / `resume --last` 等会话恢复参数以保持 helper 会话隔离）：默认隐藏（不开窗口、不抢焦点、不进 `:ls`），加 `--visible` 才分屏
 显示，`--cwd DIR` 可指定工作目录。初始消息在 helper 打出首屏后发送；helper 退出时父 Agent 会收到一条普通
 消息 `[agent-buffer] helper codex@7 exited (code 0)`，这条消息代替退出通知。helper 的环境变量里有
 `AGENT_BUFFER_PARENT` 指向父 Agent，可以在退出前用 `tell` 回报结果。helper 的 Buffer 会留着（不进 `:ls`），
 方便事后 `read` 最后的输出（除非开了 `close_on_exit`，那样它会像普通 Agent 一样被删掉），用完 `:bdelete`
-删掉即可。运行中的 helper 仍然是普通 Agent，`:AgentBuffer <profile>` 可能跳到它；想要新开一个用 `:AgentBufferNew`。`wait` 的轮询在客户端进程里做，Neovim 端不为它起任何
+删掉即可。默认隐藏（unlisted）的 helper 与前台交互完全隔离：`:AgentBuffer <profile>` 与 `:AgentBufferSend` 只会命中 `buflisted = true` 的前台 Agent（仅当加了 `--visible` 使其可见时才会被跳到；想要新开一个用 `:AgentBufferNew`）。`wait` 的轮询在客户端进程里做，Neovim 端不为它起任何
 定时器。
 
-客户端是 `$AGENT_BUFFER_CLI`（随插件分发：Windows 下是 `bin/agent-buffer.cmd`，cmd/PowerShell 里用
-`%AGENT_BUFFER_CLI%`；其余平台是 `bin/agent-buffer`）。它**不在 `PATH` 上**，要通过这个变量调用，因此也不依赖
+客户端是 `$AGENT_BUFFER_CLI`（随插件分发：Windows 下是 `bin/agent-buffer.cmd`，cmd 里用
+`"%AGENT_BUFFER_CLI%"`、PowerShell 里用 `& $env:AGENT_BUFFER_CLI`；其余平台是 `bin/agent-buffer`）。它**不在 `PATH` 上**，要通过这个变量调用，因此也不依赖
 `PATH`。消息按普通终端输入投递：多行走 bracketed paste，末尾默认补回车，接收方会当作一次提问。来自其他
 Agent 的消息带 `[from claude@3]` 前缀——这个名字本身就可以直接作为回复的 target。消息正文里的 ESC 等控制
-字符会被剥掉。选项：`--stdin`、`--force`、`--raw`、`--no-submit`、`--stop-on-dialog` / `--idle-ms`（wait）、`--visible` / `--cwd`（spawn）、`--help` / `-h`；
+字符会被剥掉。选项：`--stdin`、`--force`、`--raw`、`--no-submit`、`--stop-on-dialog` / `--idle-ms` / `--print` / `--all [--cwd DIR]`（wait）、`--visible` / `--cwd`（spawn）、`--help` / `-h`；
 `--` 用来结束选项解析，消息里出现独立的选项词（`--help`、`--force` 等）时把它写在 target 之后。
 
 以下情况拒绝投递：目标没在运行、目标就是发送方自己、消息为空、目标正显示弹窗或菜单——按 profile 的
 `dialog_hint` / `dialog_pattern` 判断，目标就是当前 Buffer 且处于 Terminal Mode 时还会用 `input_marker`。
 `--force` 可跳过这项检查。`input_marker` 需要目标的实时光标，目标不是当前聚焦的 Terminal Buffer 时会跳过；
-只配了 `input_marker` 的 profile（内置 `opencode`、`copilot`）因此只有在你正看着它时才受保护。
-有三件事**识别不出来**：目标正在生成回复；目标输入框里已有没写完的草稿（消息会照常粘贴并提交，在意草稿
+因此仅配了 `input_marker` 的自定义 profile 只有在你正看着它时才受保护（内置 `opencode`、`copilot` 同时配了 `dialog_hint`，在后台也能识别常见取消与确认弹窗）。
+有三件事**不会阻断投递**：目标正在生成回复（`list` 会标 `[busy]`、`status().busy` 为 `true`，但 `tell` 仍会粘贴提交）；目标输入框里已有没写完的草稿（消息会照常粘贴并提交，在意草稿
 就先清空）；目标刚启动、还没开始接受输入。客户端等 Neovim 没有超时：Neovim 卡在需要人回答的提示里时，
 命令（以及调用它的 Agent）会一直等到 Neovim 空闲。
 
@@ -328,34 +333,40 @@ ln -s ~/.agents/skills/buffer ~/.claude/skills/buffer
 
 ```lua
 local ab = require("agent-buffer")
-ab.open("pi")                      -- 打开/跳转（复用存活 Buffer），可传 { smods = { vertical = true }, defer_insert = false }
-ab.new("pi")                       -- 总是新建
+ab.open("pi", { cwd, prompt, submit, smods, defer_insert }) -- 打开/跳转（复用存活的前台 Buffer）
+ab.new("pi", { cwd, prompt, submit, smods, defer_insert })  -- 总是新建
 ab.restart()                       -- 重启当前 profile（新建 Buffer，保留旧）
 ab.restart({ kill_old = false })   -- 保留正在运行的进程，只再开一个
-ab.kill()                          -- 终止当前 Agent Buffer 的进程
-ab.send(text, { bufnr, submit })   -- 发送文本（多行自动用 bracketed paste）；submit = true 额外按回车
+ab.kill({ bufnr })                 -- 终止当前（或指定 `bufnr`）Agent Buffer 的进程
+ab.send(text, { bufnr, submit, wait_ready }) -- 发送文本（多行自动用 bracketed paste）；submit = true 额外按回车；wait_ready = true 等待冷启动就绪后投递
 ab.send_line({ submit, profile })  -- 发送当前行到目标 Agent Buffer
 ab.send_visual({ submit, profile })-- 发送 Visual 选区到目标 Agent Buffer
+ab.get_visual_selection()          -- 读取当前 Visual 选区表 `{ lines, text, l1, l2 }`（无选区返回 nil）
 ab.send_command("text", opts)      -- :AgentBufferSend 的底层实现
-ab.tell(target, text, { submit, force }) -- 给另一个 Agent 发消息（profile、"bufnr:N" 或 "claude@3"）
+ab.tell(target, text, { submit, force, raw }) -- 给另一个 Agent 发消息（profile、"bufnr:N" 或 "claude@3"）
 ab.read(bufnr, { lines })          -- 读该 Buffer 最近的终端输出
-ab.send_keys(bufnr, "esc")         -- 发一个逻辑按键（esc / ctrl-c / ctrl-d / enter / tab / backspace / up / down / up-app / down-app）
-ab.spawn("codex", { prompt = "审一下改动", cwd = "../repo", visible = false, win = nil, fresh = false, env = nil }) -- 派生 helper Agent（`win` 挂载到已有窗口；`fresh = true` 剥离续聊参数并设置 AGENT_BUFFER_FRESH=1）
+ab.send_keys(bufnr, "esc")         -- 发一个逻辑按键（esc / ctrl-c / ctrl-d / enter / tab / backspace / space / up / down / left / right / *-app）
+ab.spawn("codex", { prompt = "审一下改动", cwd = "../repo", visible = false, win = nil, fresh = false, auto_approve = false, env = nil }) -- 派生 helper Agent（`win` 挂载到已有窗口；`fresh = true` 剥离续聊参数并设置 AGENT_BUFFER_FRESH=1；`auto_approve = true` 追加 profile.auto_approve_args 并设置 AGENT_BUFFER_AUTO_APPROVE=1）
 ab.set_env({ MY_VAR = "value" }, { merge = false }) -- 设置全局 Agent 环境变量（默认整表替换；传 `{ merge = true }` 合并，值为 `vim.NIL` 删除该键）
 ab.get_env()                       -- 返回当前全局额外环境变量的深拷贝
 ab.set_default_profile("claude")   -- 通过公开 API 切换当前默认 profile
 ab.open_current_file()             -- 垂直分屏打开 Agent，并把当前文件路径作为上下文发送（Agent 自行处理）
 ab.scroll("up", { silent })        -- 把滚轮事件转发给 Agent（滚动其自身历史）
+ab.wheel_sequence("up")            -- 构造终端滚轮转义序列
 ab.send_esc()                      -- 把裸 Esc 发给 Agent（关闭其弹窗）
 ab.is_agent_buffer(bufnr)          -- 判断某 Buffer 是否为 Agent Buffer
-ab.status(bufnr)                   -- 公开运行态快照：{ bufnr, profile, session_id, fresh, status, running, exit_code, cwd, started_at }
+ab.mark_focused(bufnr)             -- 记录该 Agent Buffer 为最近聚焦
+ab.status(bufnr)                   -- 公开运行态快照：{ bufnr, profile, session_id, fresh, auto_approve, status, running, busy, in_dialog, last_output_at, exit_code, cwd, started_at, focused_at }
 ab.profiles()                      -- 返回所有已配置 profile 名称的有序列表
 ab.profile(name)                   -- 返回指定 profile 的只读副本（含 cmd / cwd 等），不存在时返回 nil
+ab.resume_flags(name)              -- 返回该 profile 配置的续聊参数（`fresh = true` 时会被剥离）
 ab.ensure_profile(name, spec)      -- 仅当 profile 尚未配置时注册它（绝不覆盖已有配置）
+ab.remove_profile(name)            -- 按名称移除运行时 profile
 ab.resolve_cmd(cmd, cwd)           -- 按平台感知的 PATH 规则解析可执行文件（Windows 自动匹配 .exe/.cmd）
-ab.runnable_profiles()             -- 返回当前 PATH 上可运行的 profile 名称列表
+ab.refresh_path()                  -- 清空 PATH 缓存索引（便于立即识别新安装的 CLI）
+ab.runnable_profiles()             -- 返回当前 PATH 上可运行的 profile 列表及默认项（`runnable, default_profile`）
 ab.config_files(profile_name)      -- 返回 profile 声明的 CLI 配置文件元数据（不传则返回全部）
-ab.list()                          -- 快照：{ bufnr, profile, session_id, fresh, job_id, status, exit_code, cwd, started_at }[]
+ab.list()                          -- 快照：{ bufnr, profile, session_id, fresh, auto_approve, job_id, status, busy, in_dialog, exit_code, cwd, started_at, focused_at }[]
 ```
 
 `restart` 沿用旧 Buffer 创建时的工作目录；之后再 `:cd` 不会把重启后的 Agent 带到新目录。
@@ -439,19 +450,22 @@ local info = require("agent-buffer").status(bufnr)
 --   profile = "pi",
 --   session_id = "pi-5-12948504000", -- 每次启动唯一的会话标识（同时导出为 AGENT_BUFFER_SESSION_ID）
 --   fresh = false,                   -- 通过 spawn(..., { fresh = true }) 隔离启动时为 true
+--   auto_approve = false,            -- 通过 auto_approve = true 追加了原生免确认参数时为 true
 --   status = "running", -- "running" | "exited"
 --   running = true,
 --   busy = false,                    -- 最近 2 秒内有终端输出时为 true
+--   in_dialog = false,               -- 屏幕上识别到交互弹窗或确认提示时为 true
 --   last_output_at = 12948504,       -- 最近一次终端输出时间戳（vim.uv.now()）
 --   exit_code = nil,    -- 退出时设置
 --   cwd = "/path/to/project",
 --   started_at = 12948504, -- vim.uv.now() 毫秒整数，用于排序
+--   focused_at = 3,        -- 单调递增聚焦序号（从未聚焦时为 0）
 -- }
 ```
 
 为兼容轻量状态栏插件，同时保留 `vim.b[bufnr].agent_buffer` 只读镜像。
 
-并触发 `User AgentBufferOpen` / `User AgentBufferActivity`（`data.busy = true|false`） / `User AgentBufferExit` / `User AgentBufferClosed`（`close_on_exit` 自动清理已退出 Buffer 时触发）自动命令事件（详情在 `event.data`），同时向每个 Agent 进程导出 `AGENT_BUFFER_PROFILE` 与 `AGENT_BUFFER_SESSION_ID`（`fresh = true` 时附加 `AGENT_BUFFER_FRESH=1`）。Agent 窗口会自动隔离 `sidescrolloff = 0`、关闭行号 / signcolumn / cursorline / wrap，切回普通文件 Buffer 时自动恢复原窗口选项。
+并触发 `User AgentBufferOpen` / `User AgentBufferActivity`（`data.busy = true|false`） / `User AgentBufferExit` / `User AgentBufferClosed`（`close_on_exit` 自动清理已退出 Buffer 时触发）自动命令事件（详情在 `event.data`），同时向每个 Agent 进程导出 `AGENT_BUFFER_PROFILE` 与 `AGENT_BUFFER_SESSION_ID`（`fresh = true` 时附加 `AGENT_BUFFER_FRESH=1`，`auto_approve = true` 追加了原生参数时附加 `AGENT_BUFFER_AUTO_APPROVE=1`）。Agent 窗口会自动隔离 `sidescrolloff = 0`、关闭行号 / signcolumn / cursorline / wrap，切回普通文件 Buffer 时自动恢复原窗口选项。
 statusline、bufferline 等插件可基于这些自行集成。
 
 ## 文件变更检测

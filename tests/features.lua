@@ -603,6 +603,114 @@ ab.set_env(nil)
 pcall(vim.api.nvim_buf_delete, f1, { force = true })
 pcall(vim.api.nvim_buf_delete, f2, { force = true })
 
+-- auto_approve=true appends profile.auto_approve_args without mutating profile.cmd or duplicating flags
+local aa_jobs = {}
+local orig_js_aa = vim.fn.jobstart
+vim.fn.jobstart = function(cmd, jopts)
+  aa_jobs[#aa_jobs + 1] = { cmd = vim.deepcopy(cmd), opts = vim.deepcopy(jopts) }
+  return 600 + #aa_jobs
+end
+ab.setup({
+  profiles = {
+    aa_pair = { cmd = { "nvim", "--version" }, auto_approve_args = { "-a", "never", "-s", "workspace-write" } },
+    aa_dup = { cmd = { "nvim", "-a", "on-request" }, auto_approve_args = { "-a", "never", "-s", "workspace-write" } },
+    aa_off = { cmd = { "nvim", "--version" }, auto_approve_args = false },
+  },
+  default_profile = "aa_pair",
+})
+local b_aa1 = ab.spawn("aa_pair", { auto_approve = true, visible = false })
+local b_aa2 = ab.spawn("aa_dup", { auto_approve = true, visible = false })
+local b_aa3 = ab.spawn("aa_off", { auto_approve = true, visible = false })
+local b_aa4 = ab.spawn("aa_pair", { auto_approve = false, visible = false })
+vim.fn.jobstart = orig_js_aa
+
+local c_aa1 = table.concat(aa_jobs[1].cmd, " ")
+local c_aa2 = table.concat(aa_jobs[2].cmd, " ")
+local c_aa3 = table.concat(aa_jobs[3].cmd, " ")
+local c_aa4 = table.concat(aa_jobs[4].cmd, " ")
+ok(c_aa1:find("-a never -s workspace-write", 1, true) ~= nil, "auto_approve=true appends profile.auto_approve_args")
+ok(ab.status(b_aa1) and ab.status(b_aa1).auto_approve == true and aa_jobs[1].opts.env.AGENT_BUFFER_AUTO_APPROVE == "1",
+  "status().auto_approve and AGENT_BUFFER_AUTO_APPROVE reflect active auto_approve")
+ok(#ab.profile("aa_pair").cmd == 2, "auto_approve=true does not mutate stored profile.cmd")
+ok(c_aa2:find("-a on-request", 1, true) ~= nil and c_aa2:find("-a never", 1, true) == nil and c_aa2:find("-s workspace-write", 1, true) ~= nil,
+  "auto_approve skips flags already present in profile.cmd while appending missing ones")
+ok(c_aa3:find("-a", 1, true) == nil and ab.status(b_aa3) and ab.status(b_aa3).auto_approve == false,
+  "auto_approve_args = false opts out cleanly")
+ok(c_aa4:find("-a never", 1, true) == nil and ab.status(b_aa4) and ab.status(b_aa4).auto_approve == false,
+  "auto_approve=false leaves command unmodified")
+
+-- restart preserves auto_approve on restarted buffer
+vim.fn.jobstart = function(cmd, jopts)
+  aa_jobs[#aa_jobs + 1] = { cmd = vim.deepcopy(cmd), opts = vim.deepcopy(jopts) }
+  return 650 + #aa_jobs
+end
+vim.api.nvim_set_current_buf(b_aa1)
+local b_aa_restarted = ab.restart({ kill_old = false })
+vim.fn.jobstart = orig_js_aa
+local c_aa_re = aa_jobs[#aa_jobs] and table.concat(aa_jobs[#aa_jobs].cmd, " ") or ""
+ok(
+  b_aa_restarted ~= nil
+    and c_aa_re:find("-a never -s workspace-write", 1, true) ~= nil
+    and ab.status(b_aa_restarted) ~= nil
+    and ab.status(b_aa_restarted).auto_approve == true,
+  "ab.restart preserves auto_approve across restarts"
+)
+if b_aa_restarted and vim.api.nvim_buf_is_valid(b_aa_restarted) then
+  pcall(vim.api.nvim_buf_delete, b_aa_restarted, { force = true })
+end
+for _, bb in ipairs({ b_aa1, b_aa2, b_aa3, b_aa4 }) do
+  pcall(vim.api.nvim_buf_delete, bb, { force = true })
+end
+
+-- ab.send(..., { wait_ready = true }) sends immediately once ready and queues while cold-booting
+ab.setup({
+  profiles = { wr = { cmd = long_cmd, ready_pattern = "WR_READY>" } },
+  default_profile = "wr",
+  close_on_exit = false,
+  auto_insert = false,
+  ready_delay_ms = 50,
+  ready_quiet_ms = 60,
+  ready_timeout_ms = 300,
+})
+local wr_buf = ab.spawn("wr", { visible = false })
+local wr_chunks = {}
+local orig_cs_wr = vim.fn.chansend
+vim.fn.chansend = function(_, data)
+  wr_chunks[#wr_chunks + 1] = data
+  return #data
+end
+local ok_wr = ab.send("delayed hello", { bufnr = wr_buf, submit = false, wait_ready = true })
+ok(ok_wr == true and #wr_chunks == 0, "send({ wait_ready = true }) queues delivery while cold-booting")
+vim.wait(1200, function() return #wr_chunks >= 1 end, 20)
+ok(wr_chunks[1] == "delayed hello", "send({ wait_ready = true }) delivers queued payload once ready/settled")
+local ok_wr_now = ab.send("immediate hello", { bufnr = wr_buf, submit = false, wait_ready = true })
+vim.fn.chansend = orig_cs_wr
+ok(ok_wr_now == true and wr_chunks[2] == "immediate hello", "send({ wait_ready = true }) delivers synchronously after ready_timeout_ms")
+if wr_buf and vim.api.nvim_buf_is_valid(wr_buf) then
+  pcall(vim.api.nvim_buf_delete, wr_buf, { force = true })
+end
+
+-- Hidden buffer dialog detection trims trailing PTY blank padding lines
+do
+  local screen = require("agent-buffer.screen")
+  local hbuf = vim.api.nvim_create_buf(false, true)
+  local padded = {
+    "Do you want to proceed?",
+    "1. Yes",
+    "2. No",
+    "Esc to cancel",
+  }
+  for _ = 1, 50 do
+    padded[#padded + 1] = ""
+  end
+  vim.api.nvim_buf_set_lines(hbuf, 0, -1, false, padded)
+  ok(
+    screen.in_dialog(hbuf, { dialog_hint = { "Esc to cancel" } }) == true,
+    "screen.in_dialog catches first-screen dialog in hidden buffer padded with 50 trailing blank lines"
+  )
+  pcall(vim.api.nvim_buf_delete, hbuf, { force = true })
+end
+
 -- AgentBufferClosed fires when close_on_exit removes an exited Agent buffer,
 -- and closes the Agent window even when the only other window in the tab is a sidebar (e.g. NvimTree).
 local closed_ev = nil
@@ -683,6 +791,187 @@ end, 40)
 ok(ab.status(cwd_buf) and ab.status(cwd_buf).status == "exited", "background agent transitioned to exited after ab.kill({ bufnr })")
 pcall(vim.api.nvim_buf_delete, cwd_buf, { force = true })
 vim.fn.delete(custom_cwd, "rf")
+
+-- ab.status() and ab.list() expose busy and in_dialog on running buffers
+ab.setup({
+  profiles = { dlg_prof = { cmd = long_cmd, dialog_hint = "Esc to cancel" } },
+  default_profile = "dlg_prof",
+  close_on_exit = false,
+  auto_insert = false,
+})
+local dlg_buf = vim.api.nvim_create_buf(true, false)
+vim.api.nvim_buf_set_lines(dlg_buf, 0, -1, false, { "Allow edit?", "1. Yes", "Esc to cancel" })
+local now_ts = (vim.uv or vim.loop).now()
+state.set(dlg_buf, {
+  profile = "dlg_prof",
+  job_id = 4242,
+  status = "running",
+  cwd = vim.fn.getcwd(),
+  started_at = now_ts,
+  last_output_at = now_ts,
+})
+local dlg_st = ab.status(dlg_buf)
+ok(dlg_st ~= nil and dlg_st.busy == true and dlg_st.in_dialog == true,
+  "ab.status() reports busy=true and in_dialog=true when dialog hint matches")
+local dlg_list_hit = nil
+for _, item in ipairs(ab.list()) do
+  if item.bufnr == dlg_buf then
+    dlg_list_hit = item
+    break
+  end
+end
+ok(dlg_list_hit ~= nil and dlg_list_hit.busy == true and dlg_list_hit.in_dialog == true,
+  "ab.list() reports busy and in_dialog for running buffers")
+vim.api.nvim_buf_set_lines(dlg_buf, 0, -1, false, { "All done." })
+ok(ab.status(dlg_buf).in_dialog == false, "ab.status().in_dialog clears once dialog lines disappear")
+state.clear(dlg_buf)
+pcall(vim.api.nvim_buf_delete, dlg_buf, { force = true })
+
+-- Built-in Normal-mode WinBar cue (`normal_hint = true` by default): works zero-config and never overwrites external winbars
+do
+  local win_mod = require("agent-buffer.window")
+  ab.setup({
+    profiles = { hint_prof = { cmd = long_cmd } },
+    default_profile = "hint_prof",
+    close_on_exit = false,
+    auto_insert = false,
+  })
+  vim.cmd("tabnew")
+  local saved_go_wb = vim.go.winbar
+  vim.go.winbar = ""
+  local hwin = vim.api.nvim_get_current_win()
+  local hbuf = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_win_set_buf(hwin, hbuf)
+  state.set(hbuf, { profile = "hint_prof", job_id = 9191, status = "running", cwd = vim.fn.getcwd() })
+
+  win_mod.sync_normal_hint(hwin, { force = true })
+  ok(vim.wo[hwin].winbar:find("agent-buffer.window", 1, true) ~= nil,
+    "built-in normal_hint installs %! WinBar expression when no external winbar is active")
+  local rendered_normal = win_mod.render_winbar(hwin)
+  ok(rendered_normal:find("AgentBufferNormalBar", 1, true) ~= nil and rendered_normal:find("NORMAL", 1, true) ~= nil,
+    "built-in render_winbar shows AgentBufferNormalBar cue on focused Agent terminal in Normal mode")
+
+  -- Switching focus to another window calms the WinBar back to AgentBufferWinBar without resizing PTY
+  vim.cmd("vsplit")
+  vim.cmd("enew")
+  local rendered_unfocused = win_mod.render_winbar(hwin)
+  ok(rendered_unfocused:find("AgentBufferWinBar", 1, true) ~= nil and rendered_unfocused:find("NORMAL", 1, true) == nil,
+    "built-in render_winbar calms to AgentBufferWinBar when Agent window loses focus")
+
+  -- Opt-out (`normal_hint = false`) suppresses built-in Normal cue and removes owned winbar
+  vim.api.nvim_set_current_win(hwin)
+  ab.setup({
+    profiles = { hint_prof = { cmd = long_cmd } },
+    default_profile = "hint_prof",
+    close_on_exit = false,
+    auto_insert = false,
+    normal_hint = false,
+  })
+  ok(win_mod.render_winbar(hwin) == "", "normal_hint = false suppresses built-in Normal WinBar output")
+  win_mod.sync_normal_hint(hwin, { force = true })
+  ok(vim.wo[hwin].winbar == "", "normal_hint = false detaches owned WinBar expression")
+
+  -- External/user winbar (e.g. dropbar / lualine) is NEVER overwritten or cleared
+  ab.setup({
+    profiles = { hint_prof = { cmd = long_cmd } },
+    default_profile = "hint_prof",
+    close_on_exit = false,
+    auto_insert = false,
+    normal_hint = true,
+  })
+  vim.api.nvim_set_option_value("winbar", "EXTERNAL_WB", { scope = "local", win = hwin })
+  win_mod.sync_normal_hint(hwin, { force = true })
+  ok(vim.wo[hwin].winbar == "EXTERNAL_WB", "normal_hint never overwrites an existing external winbar")
+
+  -- Detaches owned AB_WINBAR when a global winbar is enabled lazily after window open
+  vim.api.nvim_set_option_value("winbar", "", { scope = "local", win = hwin })
+  vim.go.winbar = ""
+  win_mod.sync_normal_hint(hwin, { force = true })
+  ok(vim.wo[hwin].winbar:find("agent%-buffer%.window") ~= nil, "normal_hint attaches before lazy global winbar")
+  vim.go.winbar = "LAZY_GLOBAL_WB"
+  win_mod.sync_normal_hint(hwin, { force = true })
+  ok(vim.wo[hwin].winbar == "LAZY_GLOBAL_WB", "normal_hint yields when global winbar is enabled lazily")
+
+  -- Non-zero exit code renders ✗ instead of ✓ in built-in WinBar
+  state.set(hbuf, { profile = "hint_prof", status = "exited", exit_code = 1 })
+  local failed_wb = win_mod.render_winbar(hwin)
+  ok(failed_wb:find("✗", 1, true) ~= nil, "built-in WinBar distinguishes non-zero exit with ✗")
+
+  vim.go.winbar = saved_go_wb
+  state.clear(hbuf)
+  pcall(vim.cmd, "tabclose!")
+  pcall(vim.api.nvim_buf_delete, hbuf, { force = true })
+
+  -- health.check warns on non-boolean normal_hint
+  local orig_health = vim.health
+  local warns = {}
+  vim.health = {
+    start = function() end,
+    ok = function() end,
+    info = function() end,
+    error = function() end,
+    warn = function(m) warns[#warns + 1] = tostring(m) end,
+  }
+  ab.setup({
+    profiles = { hint_prof = { cmd = long_cmd } },
+    default_profile = "hint_prof",
+    normal_hint = "always",
+  })
+  require("agent-buffer.health").check()
+  vim.health = orig_health
+  local found_nh_warn = false
+  for _, w in ipairs(warns) do
+    if w:find("normal_hint", 1, true) then
+      found_nh_warn = true
+      break
+    end
+  end
+  ok(found_nh_warn, "health.check warns when normal_hint is not a boolean")
+  ab.setup({
+    profiles = { hint_prof = { cmd = long_cmd } },
+    default_profile = "hint_prof",
+    normal_hint = true,
+  })
+end
+
+-- Unlisted background spawns (`visible = false`) are isolated from interactive ab.open / send_command,
+-- while remaining reachable via inter-agent RPC (ab.tell)
+do
+  ab.setup({
+    profiles = { bg_iso = { cmd = long_cmd } },
+    default_profile = "bg_iso",
+    close_on_exit = false,
+    auto_insert = false,
+  })
+  local bg_buf = ab.spawn("bg_iso", { visible = false })
+  ok(bg_buf ~= nil and vim.bo[bg_buf].buflisted == false, "spawn({ visible = false }) creates unlisted background buffer")
+  vim.cmd("enew")
+  local orig_notify_iso = vim.notify
+  vim.notify = function() end
+  local send_to_bg = ab.send_command("should not hit background daemon", {})
+  vim.notify = orig_notify_iso
+  ok(send_to_bg == false, ":AgentBufferSend does not target unlisted background daemon when no listed Agent exists")
+  local fg_buf = ab.open("bg_iso")
+  ok(fg_buf ~= nil and fg_buf ~= bg_buf and vim.bo[fg_buf].buflisted == true,
+    "ab.open creates a fresh listed foreground buffer instead of hijacking an unlisted background spawn")
+  if fg_buf and vim.api.nvim_buf_is_valid(fg_buf) then
+    ab.kill({ bufnr = fg_buf })
+    pcall(vim.api.nvim_buf_delete, fg_buf, { force = true })
+  end
+  local orig_cs_iso = vim.fn.chansend
+  local rpc_sent = nil
+  vim.fn.chansend = function(_, data)
+    rpc_sent = data
+    return #data
+  end
+  local ok_tell = ab.tell("bg_iso", "rpc ping", { submit = false })
+  vim.fn.chansend = orig_cs_iso
+  ok(ok_tell == true and rpc_sent == "rpc ping", "inter-agent RPC ab.tell still resolves unlisted background buffer")
+  if bg_buf and vim.api.nvim_buf_is_valid(bg_buf) then
+    ab.kill({ bufnr = bg_buf })
+    pcall(vim.api.nvim_buf_delete, bg_buf, { force = true })
+  end
+end
 
 if #failures == 0 then
   print(("features: ALL %d PASSED"):format(passed))

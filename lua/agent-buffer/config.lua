@@ -17,6 +17,7 @@ M.PROFILE_FIELDS = {
   scroll_send = true,
   skill_prefix = true,
   skill_dir = true,
+  auto_approve_args = true,
   config_files = true,
 }
 
@@ -38,6 +39,7 @@ local function builtin_profiles()
       cmd = { "claude" },
       skill_prefix = "/",
       skill_dir = "~/.claude/skills",
+      auto_approve_args = { "--dangerously-skip-permissions" },
       dialog_hint = { "Esc to close", "Esc to clear", "Esc to cancel", "Do you want to proceed?" },
       -- Wait for Claude Code's interactive prompt (avoiding early banner/auth pause).
       ready_pattern = { "❯", "\n%s*>%s" },
@@ -46,6 +48,7 @@ local function builtin_profiles()
     opencode = {
       cmd = { "opencode" },
       skill_prefix = "/",
+      auto_approve_args = { "--auto" },
       input_marker = "┃",
       dialog_hint = { "esc to cancel", "esc to close", "allow once" },
       scroll_send = { up = "\27\25", down = "\27\5" },
@@ -53,11 +56,13 @@ local function builtin_profiles()
     codex = {
       cmd = { "codex" },
       skill_prefix = "$",
+      auto_approve_args = { "-a", "never", "-s", "workspace-write" },
       dialog_hint = { "esc clear search/close", "esc back", "esc to cancel", "press enter to confirm" },
     },
     copilot = {
       cmd = { "copilot" },
       skill_prefix = "/",
+      auto_approve_args = { "--allow-all" },
       input_marker = "┃",
       dialog_hint = { "esc to cancel", "do you want to" },
     },
@@ -67,6 +72,7 @@ local function builtin_profiles()
       cmd = { "agy" },
       skill_prefix = "/",
       skill_dir = "~/.gemini/config/skills",
+      auto_approve_args = { "--dangerously-skip-permissions" },
       dialog_hint = {
         "keyboard:",
         "needs you",
@@ -111,6 +117,10 @@ M.defaults = {
   -- "always" = 任何退出都通知；false = 从不。
   -- 主动停止（restart / kill）与退出 Neovim 时不通知：前者是你自己按的，后者窗口都没了。
   notify_on_exit = "hidden",
+  -- Show a subtle local WinBar cue (`NORMAL · i to type`) when an Agent terminal buffer is
+  -- focused in Normal/Visual mode and no external/user `winbar` is active (never overwrites
+  -- existing winbars such as dropbar or lualine). Set false to disable.
+  normal_hint = true,
   -- Normal 模式下把滚轮转发给 Agent（用 chansend 发序列），让 Agent 滚自己的历史。
   -- 背景：map_esc 退出到 Normal 后，滚轮由 Neovim 处理、不再交给 Agent，于是「滚轮失效」。
   -- 开启后，在 Agent Buffer 的 Normal 模式滚轮会驱动 Agent 自己滚动，无需切回 Terminal Mode。
@@ -183,17 +193,24 @@ local function build_path_index(is_win)
   local dir_idx = 0
   for dir in env_path:gmatch("[^" .. sep .. "]+") do
     local clean = dir:gsub('^"(.*)"$', "%1")
+    if clean ~= "" and clean ~= "/" and not clean:match("^%a:[/\\]$") then
+      clean = clean:gsub("[/\\]+$", "")
+    end
     if clean ~= "" then
       dir_idx = dir_idx + 1
       local handle = uv.fs_scandir(clean)
       if handle then
+        local base = clean:gsub("\\", "/")
+        if base:sub(-1) ~= "/" then
+          base = base .. "/"
+        end
         while true do
           local name, typ = uv.fs_scandir_next(handle)
           if not name then
             break
           end
           if typ == "file" or typ == "link" or typ == nil then
-            local full = (clean .. "/" .. name):gsub("\\", "/")
+            local full = base .. name
             local key = is_win and name:lower() or name
             if not cached_path_index[key] then
               if is_win then

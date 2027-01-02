@@ -28,10 +28,6 @@ local function notify(msg, level)
   vim.notify("agent-buffer: " .. msg, level or vim.log.levels.INFO)
 end
 
-function M.is_valid_pattern(pattern)
-  return screen.is_valid_pattern(pattern)
-end
-
 local function valid_patterns(patterns, profile_name, field)
   return screen.normalize_patterns(patterns, function(p)
     notify(

@@ -126,13 +126,13 @@ function M.check()
     -- <Esc> 判据：类型 + pattern 合法性。非法 pattern 不是「不匹配」，而是每次按 <Esc>
     -- 都抛一次 Lua 错，所以启动前就会降级；这里报出来才能找到配置里的错字。
     for _, field in ipairs({ "input_marker", "dialog_hint" }) do
-      if p[field] ~= nil and not is_string_or_list(p[field]) then
-        health.warn(("[%s] invalid %s: expected a string or a non-empty list of strings"):format(name, field))
+      if p[field] ~= nil and p[field] ~= false and not is_string_or_list(p[field]) then
+        health.warn(("[%s] invalid %s: expected a string, non-empty list of strings, or false"):format(name, field))
       end
     end
-    if p.ready_pattern ~= nil then
+    if p.ready_pattern ~= nil and p.ready_pattern ~= false then
       if not is_string_or_list(p.ready_pattern) then
-        health.warn(("[%s] invalid ready_pattern: expected a string or a non-empty list of strings"):format(
+        health.warn(("[%s] invalid ready_pattern: expected a string, non-empty list of strings, or false"):format(
           name
         ))
       else
@@ -153,9 +153,9 @@ function M.check()
         tostring(p.submit_delay_ms)
       ))
     end
-    if p.dialog_pattern ~= nil then
+    if p.dialog_pattern ~= nil and p.dialog_pattern ~= false then
       if not is_string_or_list(p.dialog_pattern) then
-        health.warn(("[%s] invalid dialog_pattern: expected a Lua pattern or a list of patterns"):format(name))
+        health.warn(("[%s] invalid dialog_pattern: expected a Lua pattern, list of patterns, or false"):format(name))
       else
         local list = type(p.dialog_pattern) == "table" and p.dialog_pattern or { p.dialog_pattern }
         for _, pat in ipairs(list) do
@@ -168,9 +168,9 @@ function M.check()
         end
       end
     end
-    if p.scroll_send ~= nil and not is_valid_scroll_send(p.scroll_send) then
+    if p.scroll_send ~= nil and p.scroll_send ~= false and not is_valid_scroll_send(p.scroll_send) then
       health.warn(
-        ("[%s] invalid scroll_send = %s: use page / arrow / sgr / x10 / opencode_line or { up = ..., down = ... }"):format(
+        ("[%s] invalid scroll_send = %s: use page / arrow / sgr / x10 / opencode_line, { up = ..., down = ... }, or false"):format(
           name,
           tostring(p.scroll_send)
         )
@@ -182,11 +182,28 @@ function M.check()
         vim.inspect(p.skill_prefix)
       ))
     end
-    if p.skill_dir ~= nil and (type(p.skill_dir) ~= "string" or p.skill_dir == "") then
-      health.warn(("[%s] invalid skill_dir = %s: expected a non-empty directory path"):format(
+    if p.skill_dir ~= nil and p.skill_dir ~= false and (type(p.skill_dir) ~= "string" or p.skill_dir == "") then
+      health.warn(("[%s] invalid skill_dir = %s: expected a non-empty directory path or false"):format(
         name,
         vim.inspect(p.skill_dir)
       ))
+    end
+    if p.auto_approve_args ~= nil and p.auto_approve_args ~= false then
+      local valid_aa = type(p.auto_approve_args) == "table" and #p.auto_approve_args > 0
+      if valid_aa then
+        for _, tok in ipairs(p.auto_approve_args) do
+          if type(tok) ~= "string" or tok == "" then
+            valid_aa = false
+            break
+          end
+        end
+      end
+      if not valid_aa then
+        health.warn(("[%s] invalid auto_approve_args = %s: expected a non-empty list of flag strings or false"):format(
+          name,
+          vim.inspect(p.auto_approve_args)
+        ))
+      end
     end
     if p.config_files ~= nil then
       if type(p.config_files) ~= "table" then
@@ -261,6 +278,10 @@ function M.check()
     health.warn(
       ("invalid notify_on_exit = %s: use false / \"hidden\" / \"always\""):format(vim.inspect(notify_policy))
     )
+  end
+
+  if opts.normal_hint ~= nil and type(opts.normal_hint) ~= "boolean" then
+    health.warn(("invalid normal_hint = %s: expected boolean"):format(vim.inspect(opts.normal_hint)))
   end
 
   local send = opts.normal_scroll_send
